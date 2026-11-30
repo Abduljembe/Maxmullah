@@ -908,8 +908,8 @@ async function resolveDirectMediaSource(
     }
   }
 
-  if (tmdbId > 0) {
-    const publicDirect = await resolvePublicDirectStream(type, tmdbId, season, episode);
+  if (tmdbId > 0 || imdbId) {
+    const publicDirect = await resolvePublicDirectStream(type, tmdbId, season, episode, imdbId);
     if (publicDirect) {
       return publicDirect;
     }
@@ -922,6 +922,11 @@ const STREAM_ENVELOPE_BASE = 'https://new.vidnest.fun';
 const STREAM_ENVELOPE_REFERER = 'https://vidnest.fun/';
 const STREAM_ENVELOPE_KEY = 'K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2';
 const ONEHD_WORKER_BASE = 'https://vidrift-cf.money-2.workers.dev';
+const VIDSPARK_API_BASE = 'https://vidspark.to/api/vidora/v1';
+const VIDSPARK_REFERER = 'https://vidspark.to/';
+const VIDSPARK_PLAYER_KEY =
+  (process.env.VIDSPARK_PLAYER_KEY || '').trim() ||
+  '3a67e8866ae1d2bb9e81fe7f73315a56eb3bdf5e3e755c7554c8be6910aa6b13';
 
 function appendStreamNonce(rawUrl: string): string {
   const token = crypto
@@ -958,14 +963,172 @@ async function decodeStreamEnvelope(payload: unknown): Promise<Record<string, un
   return JSON.parse(plain) as Record<string, unknown>;
 }
 
+async function resolveVidSparkDirectStream(
+  type: 'movie' | 'tv',
+  idSlug: string,
+  season: number,
+  episode: number
+): Promise<{ rank: number; resolution: DirectMediaResolution } | null> {
+  if (!idSlug) return null;
+  const endpoint =
+    type === 'tv'
+      ? `${VIDSPARK_API_BASE}/tv/${encodeURIComponent(idSlug)}/${season}/${episode}`
+      : `${VIDSPARK_API_BASE}/movie/${encodeURIComponent(idSlug)}`;
+  const refererPage =
+    type === 'tv'
+      ? `https://vidspark.to/tv/${encodeURIComponent(idSlug)}/${season}/${episode}`
+      : `https://vidspark.to/movie/${encodeURIComponent(idSlug)}`;
+
+  try {
+    const apiRes = await fetch(endpoint, {
+      headers: {
+        'x-player-key': VIDSPARK_PLAYER_KEY,
+        Referer: refererPage,
+        Origin: 'https://vidspark.to',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(3200),
+    });
+    if (!apiRes.ok) return null;
+    const data = (await apiRes.json().catch(() => null)) as {
+      result?: boolean;
+      sources?: Array<{
+        url?: string;
+        tracks?: Array<{ file?: string; label?: string; language?: string }>;
+      }>;
+    } | null;
+
+    const rawStreamUrl = data?.result ? data.sources?.[0]?.url?.trim() || '' : '';
+    const validStream = rawStreamUrl ? isAllowedRemoteUrl(rawStreamUrl) : null;
+    if (!validStream) return null;
+
+    const isMp4 = /\.(mp4|mpv)(\?|$)/i.test(validStream.pathname);
+    const verifyRes = await fetch(validStream.toString(), {
+      method: isMp4 ? 'HEAD' : 'GET',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Referer: VIDSPARK_REFERER,
+        Origin: 'https://vidspark.to',
+      },
+      signal: AbortSignal.timeout(2600),
+    });
+    if (!verifyRes.ok && verifyRes.status !== 206) return null;
+    const ct = (verifyRes.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) return null;
+
+    let detectedCodec: DirectStreamCodec = isMp4 ? 'mp4' : 'hls';
+    let maxDetectedHeight = parseStreamQualityHeight(validStream.toString());
+
+    if (!isMp4) {
+      const snippet = (await verifyRes.text()).trimStart();
+      if (!snippet.startsWith('#EXTM3U')) return null;
+      const hasAvc = /avc1/i.test(snippet);
+      const hasHevc = /(hvc1|hev1)/i.test(snippet);
+      if (hasAvc) detectedCodec = 'h264';
+      else if (hasHevc) detectedCodec = 'hevc';
+
+      const resMatches = Array.from(snippet.matchAll(/RESOLUTION\s*=\s*\d+x(\d+)/gi));
+      for (const match of resMatches) {
+        const parsedH = parseInt(match[1], 10);
+        if (Number.isFinite(parsedH) && parsedH > maxDetectedHeight) {
+          maxDetectedHeight = parsedH;
+        }
+      }
+    }
+
+    let subtitleUrl: string | undefined;
+    let subtitleLabel: string | undefined;
+    let tracks = Array.isArray(data?.sources?.[0]?.tracks) ? data.sources[0].tracks : [];
+
+    if (tracks.length === 0) {
+      try {
+        const subEndpoint =
+          type === 'tv'
+            ? `${VIDSPARK_API_BASE}/subtitles/tv/${encodeURIComponent(idSlug)}/${season}/${episode}`
+            : `${VIDSPARK_API_BASE}/subtitles/movie/${encodeURIComponent(idSlug)}`;
+        const subRes = await fetch(subEndpoint, {
+          headers: {
+            'x-player-key': VIDSPARK_PLAYER_KEY,
+            Referer: refererPage,
+            Origin: 'https://vidspark.to',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(1800),
+        });
+        if (subRes.ok) {
+          const subJson = (await subRes.json().catch(() => null)) as {
+            tracks?: Array<{ src?: string; file?: string; label?: string; language?: string }>;
+          } | null;
+          if (Array.isArray(subJson?.tracks)) {
+            tracks = subJson.tracks.map((tr) => ({
+              file: tr.file || (tr.src ? `https://vidspark.to/api/vidora/${tr.src.replace(/^\/+/, '')}` : undefined),
+              label: tr.label,
+              language: tr.language,
+            }));
+          }
+        }
+      } catch {
+        // Optional subtitle probe failure is non-fatal
+      }
+    }
+
+    const validTracks = tracks.filter((tr) => Boolean(tr?.file && isAllowedRemoteUrl(tr.file)));
+    if (validTracks.length > 0) {
+      const engTrack =
+        validTracks.find((tr) => /\b(en|eng|english)\b/i.test(`${tr.language || ''} ${tr.label || ''}`)) ||
+        validTracks[0];
+      if (engTrack?.file) {
+        subtitleUrl = engTrack.file;
+        subtitleLabel = engTrack.label || engTrack.language || 'English';
+      }
+    }
+
+    const qualityWeight =
+      maxDetectedHeight >= 1000
+        ? -6
+        : maxDetectedHeight >= 720
+          ? -3
+          : maxDetectedHeight > 0 && maxDetectedHeight < 720
+            ? 15
+            : -2;
+    const codecWeight =
+      detectedCodec === 'h264' ? 0 : detectedCodec === 'mp4' || detectedCodec === 'hls' ? 2 : 10;
+
+    return {
+      rank: qualityWeight + codecWeight,
+      resolution: {
+        url: validStream.toString(),
+        subtitleUrl,
+        subtitleLabel,
+        referer: VIDSPARK_REFERER,
+        needsProxy: true,
+        codec: detectedCodec,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function resolvePublicDirectStream(
   type: 'movie' | 'tv',
   tmdbId: number,
   season: number,
-  episode: number
+  episode: number,
+  imdbId?: string
 ): Promise<DirectMediaBundle | null> {
-  if (Date.now() < publicDirectCooldownUntil) {
-    return null;
+  const vidsparkIdSlug = tmdbId > 0 ? String(tmdbId) : imdbId || '';
+  const vidsparkPromise = vidsparkIdSlug
+    ? resolveVidSparkDirectStream(type, vidsparkIdSlug, season, episode)
+    : Promise.resolve(null);
+
+  if (tmdbId <= 0 || Date.now() < publicDirectCooldownUntil) {
+    const vidsparkOnly = await vidsparkPromise;
+    return vidsparkOnly ? { primary: vidsparkOnly.resolution, fallbacks: [] } : null;
   }
 
   const pathSuffix =
@@ -1169,11 +1332,19 @@ async function resolvePublicDirectStream(
     }
   };
 
-  const settled = await Promise.allSettled(candidates.map((c) => probeSource(c)));
+  const [settled, vidsparkResult] = await Promise.all([
+    Promise.allSettled(candidates.map((c) => probeSource(c))),
+    vidsparkPromise,
+  ]);
   const validResults = settled
     .map((r) => (r.status === 'fulfilled' ? r.value : null))
-    .filter((v): v is { rank: number; resolution: DirectMediaResolution } => v !== null)
-    .sort((a, b) => a.rank - b.rank);
+    .filter((v): v is { rank: number; resolution: DirectMediaResolution } => v !== null);
+
+  if (vidsparkResult) {
+    validResults.push(vidsparkResult);
+  }
+
+  validResults.sort((a, b) => a.rank - b.rank);
 
   if (validResults.length === 0) {
     publicDirectCooldownUntil = Date.now() + PUBLIC_DIRECT_COOLDOWN_MS;
@@ -1203,6 +1374,14 @@ const EMBED_SHIELD_ALLOWED_HOSTS = new Set([
   'vidsrc.wtf',
   'vixsrc.to',
   'www.vixsrc.to',
+  'vidspark.to',
+  'www.vidspark.to',
+  'videasy.xyz',
+  'www.videasy.xyz',
+  'vidsrc.mov',
+  'www.vidsrc.mov',
+  'vidsrc.win',
+  'www.vidsrc.win',
 ]);
 
 function isAllowedEmbedShieldUrl(rawUrl: string): URL | null {
@@ -1728,11 +1907,11 @@ export function createApiApp(existingApp?: express.Express): express.Express {
       const vixsrcAvailable = inVixCatalog && vixEmbedOk;
 
       const availableServers: Array<
-        'vidsrc_sh' | 'vidlink' | 'vidnest' | 'vidsrc_su' | 'vixsrc'
-      > = ['vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su'];
+        'vidspark' | 'vidsrc_sh' | 'vidlink' | 'vidnest' | 'vidsrc_su' | 'videasy' | 'vidsrc_mov' | 'vidsrc_win' | 'vixsrc'
+      > = ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'];
       if (vixsrcAvailable) availableServers.push('vixsrc');
 
-      const recommendedServer: 'vidsrc_sh' | 'vixsrc' | 'vidlink' = 'vidsrc_sh';
+      const recommendedServer: 'vidspark' | 'vidsrc_sh' | 'vixsrc' | 'vidlink' = 'vidspark';
 
       const payload = {
         directStreamUrl: directResolution?.primary.url,
@@ -1744,6 +1923,7 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         directStreamFallbacks: directResolution?.fallbacks || [],
         vidlinkAvailable: vidlinkOk,
         vidfastAvailable: false,
+        videasyAvailable: true,
         vixsrcAvailable,
         availableServers,
         primeSrcHosts,
@@ -1768,9 +1948,10 @@ export function createApiApp(existingApp?: express.Express): express.Express {
       res.status(502).json({
         error: msg,
         vidlinkAvailable: true,
+        videasyAvailable: true,
         vixsrcAvailable: false,
-        recommendedServer: 'vidsrc_sh',
-        availableServers: ['vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su'],
+        recommendedServer: 'vidspark',
+        availableServers: ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
         primeSrcHosts: [],
       });
     }
@@ -1848,10 +2029,15 @@ export function createApiApp(existingApp?: express.Express): express.Express {
       }
 
       const pathPlusSearch = finalUrl.pathname + finalUrl.search;
+      const contentLenHeader = Number(upstream.headers.get('content-length') || '0');
       const isLikelyPlaylist =
         contentType.includes('mpegurl') ||
         contentType.includes('vnd.apple.mpegurl') ||
-        /\.m3u8(\?|$)/i.test(pathPlusSearch);
+        /\.m3u8(\?|$)/i.test(pathPlusSearch) ||
+        ((contentType.includes('javascript') ||
+          contentType.includes('json') ||
+          contentType.includes('text/plain')) &&
+          (!contentLenHeader || contentLenHeader < 2 * 1024 * 1024));
 
       const isLikelySubtitle =
         contentType.includes('text/vtt') ||

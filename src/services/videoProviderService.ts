@@ -2,6 +2,7 @@ import { MediaItem } from '../types';
 import { prewarmStreamUrl, wrapWithEmbedShieldProxy } from '../utils/adBlocker';
 
 export type VideoStreamProvider =
+  | 'vidspark'
   | 'vidsrc_su'
   | 'vidsrc_sh'
   | 'autoembed'
@@ -9,9 +10,11 @@ export type VideoStreamProvider =
   | 'vidnest'
   | 'vidsrc_wtf'
   | 'vixsrc'
+  | 'videasy'
+  | 'vidsrc_mov'
+  | 'vidsrc_win'
   | 'primesrc'
   | 'vidfast'
-  | 'videasy'
   | 'superembed'
   | '2embed'
   | 'vidsrc'
@@ -19,6 +22,7 @@ export type VideoStreamProvider =
 
 export type VidukiServerId = 1 | 2 | 3 | 4;
 export type AnyServerId =
+  | 'vidspark'
   | 'vidsrc_su'
   | 'vidsrc_sh'
   | 'autoembed'
@@ -26,9 +30,11 @@ export type AnyServerId =
   | 'vidnest'
   | 'vidsrc_wtf'
   | 'vixsrc'
+  | 'videasy'
+  | 'vidsrc_mov'
+  | 'vidsrc_win'
   | 'primesrc'
   | 'vidfast'
-  | 'videasy'
   | 'superembed'
   | '2embed'
   | 'vidsrc';
@@ -44,6 +50,15 @@ export interface VidukiServerDefinition {
 }
 
 export const VIDUKI_SERVERS: VidukiServerDefinition[] = [
+  {
+    id: 'vidspark',
+    name: 'VidSpark HD',
+    tag: 'Direct HLS · Ad-Free',
+    badge: 'VidSpark',
+    description: 'Direct .m3u8 HLS & VTT subtitles API with clean HTML5 fallback.',
+    adFree: true,
+    latencyMs: 24,
+  },
   {
     id: 'vidsrc_su',
     name: 'MullahStream Instant',
@@ -108,6 +123,33 @@ export const VIDUKI_SERVERS: VidukiServerDefinition[] = [
     latencyMs: 135,
   },
   {
+    id: 'videasy',
+    name: 'Videasy Mirror',
+    tag: 'Backup · Shielded',
+    badge: 'Videasy',
+    description: 'Shielded Videasy movie & TV embed mirror.',
+    adFree: false,
+    latencyMs: 145,
+  },
+  {
+    id: 'vidsrc_mov',
+    name: 'VidSrc.mov Mirror',
+    tag: 'Backup · Shielded',
+    badge: 'VidSrc.mov',
+    description: 'Shielded VidSrc.mov movie & episode embed mirror.',
+    adFree: false,
+    latencyMs: 150,
+  },
+  {
+    id: 'vidsrc_win',
+    name: 'VidSrc.win Multi',
+    tag: 'Backup · Multi-Server',
+    badge: 'VidSrc.win',
+    description: 'Shielded multi-provider portal for movies and series.',
+    adFree: false,
+    latencyMs: 155,
+  },
+  {
     id: 'primesrc',
     name: 'PrimeSrc Hosts',
     tag: 'Backup · Manual Hosts',
@@ -128,7 +170,7 @@ export const VIDUKI_SERVERS: VidukiServerDefinition[] = [
 ];
 
 const VALID_SERVER_IDS = new Set<string>(VIDUKI_SERVERS.map((s) => s.id));
-const DEPRECATED_SERVER_IDS = new Set<string>(['vidfast', 'videasy', 'superembed', '2embed']);
+const DEPRECATED_SERVER_IDS = new Set<string>(['vidfast', 'superembed', '2embed']);
 const SANDBOX_SENSITIVE_SERVERS = new Set<string>(['autoembed', 'vidsrc_wtf']);
 
 export function isNestedPreviewFrame(): boolean {
@@ -143,11 +185,11 @@ export function isNestedPreviewFrame(): boolean {
 export function normalizeActiveServerId(raw?: string | null): AnyServerId {
   if (raw && VALID_SERVER_IDS.has(raw) && !DEPRECATED_SERVER_IDS.has(raw)) {
     if (isNestedPreviewFrame() && SANDBOX_SENSITIVE_SERVERS.has(raw)) {
-      return 'vidsrc_sh';
+      return 'vidspark';
     }
     return raw as AnyServerId;
   }
-  return 'vidsrc_sh';
+  return 'vidspark';
 }
 
 export function isAdFreeServer(serverId: AnyServerId): boolean {
@@ -156,8 +198,8 @@ export function isAdFreeServer(serverId: AnyServerId): boolean {
 
 export function getNextFastestServer(currentServer: AnyServerId): AnyServerId {
   const order: AnyServerId[] = isNestedPreviewFrame()
-    ? ['vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'vixsrc', 'vidsrc']
-    : ['vidsrc_sh', 'autoembed', 'vidlink', 'vidsrc_wtf', 'vidnest', 'vidsrc_su', 'vixsrc', 'vidsrc'];
+    ? ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vixsrc', 'vidsrc']
+    : ['vidspark', 'vidsrc_sh', 'autoembed', 'vidlink', 'vidsrc_wtf', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vixsrc', 'vidsrc'];
   const idx = order.indexOf(currentServer);
   if (idx === -1 || idx === order.length - 1) {
     return order[0];
@@ -239,8 +281,8 @@ const STORAGE_KEY_RESUME_PREFIX = 'mullahmax_resume_sec_';
 export const STORAGE_KEY_VIDLINK_PROGRESS = 'vidLinkProgress';
 
 const DEFAULT_CONFIG: VideoProviderConfig = {
-  provider: 'vidsrc_sh',
-  vidukiServer: 'vidsrc_sh',
+  provider: 'vidspark',
+  vidukiServer: 'vidspark',
   accentColor: 'FFFFFF',
   secondaryColor: '3F3F46',
   iconColor: 'FFFFFF',
@@ -653,6 +695,30 @@ export function generateStreamSource(
   const requestedServer = overrideServer ?? cfg.vidukiServer ?? 'vidsrc_su';
   const server: AnyServerId = normalizeActiveServerId(requestedServer);
 
+  const useShieldProxy = customization?.adShieldEnabled ?? cfg.adShieldEnabled ?? true;
+
+  // 0. VidSpark HD (Vidora HTML5/HLS player with postMessage sync & direct .m3u8 API)
+  if (server === 'vidspark') {
+    const startSec =
+      typeof customization?.startAt === 'number' && customization.startAt > 5
+        ? Math.floor(customization.startAt)
+        : 0;
+    const vsParams = new URLSearchParams();
+    vsParams.set('theme', color);
+    if (startSec > 0) vsParams.set('t', String(startSec));
+    const basePath =
+      media.type === 'series'
+        ? `https://vidspark.to/tv/${targetId}/${sNum}/${epNum}`
+        : `https://vidspark.to/movie/${targetId}`;
+    return {
+      type: 'iframe',
+      url: `${basePath}?${vsParams.toString()}`,
+      providerName: 'VidSpark',
+      serverId: 'vidspark',
+      targetId,
+    };
+  }
+
   // 1. VidSrc.su Instant HTML5/HLS Player (Lightweight Vite SPA, zero Cloudflare challenge)
   if (server === 'vidsrc_su') {
     const url =
@@ -758,7 +824,52 @@ export function generateStreamSource(
     };
   }
 
-  // 8. PrimeSrc
+  // 8. Videasy (Shielded wrapper around VidSpark)
+  if (server === 'videasy') {
+    const rawVideasyUrl =
+      media.type === 'series'
+        ? `https://videasy.xyz/embed/tv/${targetId}/${sNum}/${epNum}`
+        : `https://videasy.xyz/embed/movie/${targetId}`;
+    return {
+      type: 'iframe',
+      url: useShieldProxy ? wrapWithEmbedShieldProxy(rawVideasyUrl) : rawVideasyUrl,
+      providerName: 'Videasy',
+      serverId: 'videasy',
+      targetId,
+    };
+  }
+
+  // 9. VidSrc.mov (Shielded wrapper around VidSrc.sh)
+  if (server === 'vidsrc_mov') {
+    const rawMovUrl =
+      media.type === 'series'
+        ? `https://vidsrc.mov/embed/tv/${targetId}/${sNum}/${epNum}`
+        : `https://vidsrc.mov/embed/movie/${targetId}`;
+    return {
+      type: 'iframe',
+      url: useShieldProxy ? wrapWithEmbedShieldProxy(rawMovUrl) : rawMovUrl,
+      providerName: 'VidSrc.mov',
+      serverId: 'vidsrc_mov',
+      targetId,
+    };
+  }
+
+  // 10. VidSrc.win (Shielded multi-server portal)
+  if (server === 'vidsrc_win') {
+    const rawWinUrl =
+      media.type === 'series'
+        ? `https://vidsrc.win/watch/${targetId}?s=${sNum}&e=${epNum}`
+        : `https://vidsrc.win/watch/${targetId}`;
+    return {
+      type: 'iframe',
+      url: useShieldProxy ? wrapWithEmbedShieldProxy(rawWinUrl) : rawWinUrl,
+      providerName: 'VidSrc.win',
+      serverId: 'vidsrc_win',
+      targetId,
+    };
+  }
+
+  // 11. PrimeSrc
   if (server === 'primesrc') {
     const isTmdb = !targetId.startsWith('tt');
     const idQuery = isTmdb ? `tmdb=${targetId}` : `imdb=${targetId}`;
@@ -775,9 +886,7 @@ export function generateStreamSource(
     };
   }
 
-  const useShieldProxy = customization?.adShieldEnabled ?? cfg.adShieldEnabled ?? true;
-
-  // 9. VidSrc Pro (Legacy Backup - wrapped with JS redirect ad shield when active)
+  // 12. VidSrc Pro (Legacy Backup - wrapped with JS redirect ad shield when active)
   const rawUrl =
     media.type === 'series'
       ? `https://vidsrc.to/embed/tv/${imdbFallback}/${sNum}/${epNum}`
@@ -1101,9 +1210,10 @@ export async function fetchLiveServerSources(
 
     return {
       vidlinkAvailable: true,
+      videasyAvailable: true,
       vixsrcAvailable: false,
-      recommendedServer: 'vidsrc_sh',
-      availableServers: ['vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su'],
+      recommendedServer: 'vidspark',
+      availableServers: ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
       primeSrcHosts: [],
     };
   })();

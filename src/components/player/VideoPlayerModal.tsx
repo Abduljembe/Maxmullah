@@ -65,15 +65,18 @@ interface TrackOption {
 }
 
 const DEFAULT_FALLBACK_QUEUE: AnyServerId[] = [
+  'vidspark',
   'vidsrc_sh',
   'vidlink',
   'vidnest',
   'vidsrc_su',
+  'videasy',
+  'vidsrc_mov',
+  'vidsrc_win',
   'vidsrc',
 ];
 const DEPRECATED_QUEUE_SERVERS = new Set<AnyServerId>([
   'vidfast',
-  'videasy',
   'superembed',
   '2embed',
   'primesrc',
@@ -585,7 +588,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     const handlePlayerMessage = (event: MessageEvent) => {
       const origin = event.origin || '';
       const isTrustedPlayerOrigin =
+        origin === window.location.origin ||
         origin === 'https://vidlink.pro' ||
+        origin.includes('vidspark') ||
+        origin.includes('videasy') ||
         origin.includes('vidsrc') ||
         origin.includes('autoembed') ||
         origin.includes('vidnest') ||
@@ -597,7 +603,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const rawData = event.data as
         | Partial<VixSrcPlayerEvent>
         | Partial<VidLinkMediaDataEvent>
-        | { type?: string; event?: string }
+        | {
+            type?: string;
+            event?: string;
+            source?: string;
+            currentTime?: number;
+            duration?: number;
+            data?: Record<string, unknown>;
+          }
         | null;
       if (!rawData || typeof rawData !== 'object') return;
 
@@ -614,7 +627,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }
 
       if (rawData.type === 'MEDIA_DATA' && 'data' in rawData && rawData.data) {
-        saveVidLinkMediaData(rawData.data);
+        saveVidLinkMediaData(rawData.data as VidLinkMediaProgressEntry);
         const dataObj = rawData.data as
           | VidLinkMediaProgressEntry
           | Record<string, VidLinkMediaProgressEntry>;
@@ -643,7 +656,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
-      if (rawData.type !== 'PLAYER_EVENT' || !('data' in rawData) || !rawData.data) return;
+      const isVidSparkEvent =
+        (rawData as { source?: string }).source === 'vidspark-player' &&
+        typeof (rawData as { event?: string }).event === 'string';
+
+      if (!isVidSparkEvent && (rawData.type !== 'PLAYER_EVENT' || !('data' in rawData) || !rawData.data)) {
+        return;
+      }
+
+      const eventPayload = isVidSparkEvent
+        ? (rawData as {
+            event?: string;
+            currentTime?: number;
+            duration?: number;
+            season?: number;
+            episode?: number;
+          })
+        : (rawData as VixSrcPlayerEvent).data;
 
       const {
         event: playerEvent,
@@ -651,7 +680,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         duration: evDur,
         season: evSeason,
         episode: evEpisode,
-      } = rawData.data;
+      } = eventPayload;
       const curSec = typeof evTime === 'number' && Number.isFinite(evTime) ? evTime : 0;
       const totalSec = typeof evDur === 'number' && Number.isFinite(evDur) ? evDur : 0;
       const effSeason = typeof evSeason === 'number' && evSeason > 0 ? evSeason : currentSeason;
