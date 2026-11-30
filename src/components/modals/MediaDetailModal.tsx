@@ -12,6 +12,7 @@ import {
   Star,
   Link2,
   Trash2,
+  RotateCcw,
 } from 'lucide-react';
 import { MediaItem } from '../../types';
 import { PLATFORM_INFO } from '../../data/mediaData';
@@ -23,12 +24,15 @@ import {
   saveCustomDirectStream,
   removeCustomDirectStream,
   prefetchLiveServerSources,
+  getSavedResumeSeconds,
+  getVidLinkResumeSeconds,
+  formatResumeTime,
 } from '../../services/videoProviderService';
 
 interface MediaDetailModalProps {
   media: MediaItem;
   onClose: () => void;
-  onPlay: (seasonNum?: number, episodeNum?: number) => void;
+  onPlay: (seasonNum?: number, episodeNum?: number, startOver?: boolean) => void;
   onOpenDownload: (seasonNum?: number, episodeNum?: number) => void;
   onSelectMedia: (item: MediaItem) => void;
   allMedia: MediaItem[];
@@ -48,9 +52,13 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
     toggleWatchlist,
     getMediaRating,
     rateMedia,
+    getWatchProgressForMedia,
   } = useProfile();
 
-  const [selectedSeason, setSelectedSeason] = useState(1);
+  const savedHistoryEntry = getWatchProgressForMedia(media);
+  const [selectedSeason, setSelectedSeason] = useState(
+    () => (media.type === 'series' && savedHistoryEntry?.season ? savedHistoryEntry.season : 1)
+  );
   const [copiedShare, setCopiedShare] = useState(false);
   const [showDirectPanel, setShowDirectPanel] = useState(false);
   const [hasDirectAttached, setHasDirectAttached] = useState(false);
@@ -88,6 +96,35 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
 
   const seasons = ensureMediaSeasons(media);
   const currentSeasonData = seasons.find((s) => s.seasonNumber === selectedSeason) || seasons[0];
+
+  const targetPlaySeason = media.type === 'series' ? selectedSeason : 1;
+  const targetPlayEpisode =
+    media.type === 'series' &&
+    savedHistoryEntry &&
+    (savedHistoryEntry.season || 1) === selectedSeason
+      ? savedHistoryEntry.episode || 1
+      : 1;
+
+  const localSavedSec = getSavedResumeSeconds(media, targetPlaySeason, targetPlayEpisode);
+  const vidLinkSavedSec = getVidLinkResumeSeconds(media, targetPlaySeason, targetPlayEpisode);
+  const profileSavedSec =
+    savedHistoryEntry &&
+    savedHistoryEntry.progressPercentage < 98 &&
+    (media.type !== 'series' ||
+      ((savedHistoryEntry.season || 1) === targetPlaySeason &&
+        (savedHistoryEntry.episode || 1) === targetPlayEpisode)) &&
+    typeof savedHistoryEntry.currentTimeSeconds === 'number'
+      ? Math.floor(savedHistoryEntry.currentTimeSeconds)
+      : 0;
+  const resumeSeconds = Math.max(localSavedSec, vidLinkSavedSec, profileSavedSec);
+  const hasResumeProgress =
+    resumeSeconds > 5 ||
+    Boolean(
+      savedHistoryEntry &&
+        savedHistoryEntry.progressPercentage > 0 &&
+        savedHistoryEntry.progressPercentage < 98 &&
+        (media.type !== 'series' || (savedHistoryEntry.season || 1) === selectedSeason)
+    );
 
   const similarItems = allMedia
     .filter(
@@ -202,12 +239,43 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
             {/* Quick Action Buttons */}
             <div className="flex flex-wrap items-center gap-3 mt-4">
               <button
-                onClick={() => onPlay(media.type === 'series' ? selectedSeason : undefined, 1)}
+                onClick={() =>
+                  onPlay(media.type === 'series' ? targetPlaySeason : undefined, targetPlayEpisode)
+                }
                 className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-white text-slate-950 hover:bg-slate-200 font-bold text-sm transition-all shadow-lg cursor-pointer"
               >
                 <Play className="w-4 h-4 fill-current" />
-                <span>{media.type === 'series' ? `Play Season ${selectedSeason}, Episode 1` : 'Play Now'}</span>
+                <span>
+                  {hasResumeProgress
+                    ? media.type === 'series'
+                      ? resumeSeconds > 5
+                        ? `Resume S${targetPlaySeason} E${targetPlayEpisode} · ${formatResumeTime(resumeSeconds)}`
+                        : `Resume S${targetPlaySeason} E${targetPlayEpisode}`
+                      : resumeSeconds > 5
+                        ? `Resume (${formatResumeTime(resumeSeconds)})`
+                        : 'Resume'
+                    : media.type === 'series'
+                      ? `Play Season ${selectedSeason}, Episode 1`
+                      : 'Play Now'}
+                </span>
               </button>
+
+              {hasResumeProgress && (
+                <button
+                  onClick={() =>
+                    onPlay(
+                      media.type === 'series' ? targetPlaySeason : undefined,
+                      targetPlayEpisode,
+                      true
+                    )
+                  }
+                  className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold border bg-white/10 hover:bg-white/20 text-white border-white/15 transition-all cursor-pointer"
+                  title="Play from the beginning (0:00)"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Start Over</span>
+                </button>
+              )}
 
               <button
                 onClick={() => onOpenDownload(media.type === 'series' ? selectedSeason : undefined, media.type === 'series' ? 1 : undefined)}
@@ -492,6 +560,16 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                     selectedSeason,
                     ep.episodeNumber
                   );
+                  const epResumeSec = Math.max(
+                    getSavedResumeSeconds(media, selectedSeason, ep.episodeNumber),
+                    getVidLinkResumeSeconds(media, selectedSeason, ep.episodeNumber),
+                    savedHistoryEntry &&
+                      (savedHistoryEntry.season || 1) === selectedSeason &&
+                      (savedHistoryEntry.episode || 1) === ep.episodeNumber &&
+                      savedHistoryEntry.progressPercentage < 98
+                      ? savedHistoryEntry.currentTimeSeconds || 0
+                      : 0
+                  );
 
                   return (
                     <div
@@ -510,12 +588,17 @@ export const MediaDetailModal: React.FC<MediaDetailModalProps> = ({
                           <Play className="w-4 h-4 fill-current ml-0.5" />
                         </button>
                         <div>
-                          <div className="flex items-center gap-2 mb-1">
+                          <div className="flex items-center gap-2 mb-1 flex-wrap">
                             <span className="text-xs text-rose-400 font-bold">
                               EP {ep.episodeNumber}
                             </span>
                             <span className="text-sm font-bold text-white">{ep.title}</span>
                             <span className="text-xs text-slate-400 font-mono">· {ep.duration}</span>
+                            {epResumeSec > 5 && (
+                              <span className="text-[11px] font-semibold text-amber-300 bg-amber-500/15 px-1.5 py-0.5 rounded tabular-nums">
+                                Resume {formatResumeTime(epResumeSec)}
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-slate-300 leading-relaxed max-w-xl">
                             {ep.synopsis}

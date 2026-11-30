@@ -11,9 +11,19 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { StreamingPlatform, UserProfile } from '../types';
+import { MediaItem, StreamingPlatform, UserProfile, WatchHistoryEntry } from '../types';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from './AuthContext';
+import { getMediaCanonicalKeys } from '../services/videoProviderService';
+
+export interface WatchProgressUpdateOptions {
+  media?: MediaItem;
+  currentTimeSeconds?: number;
+  durationSeconds?: number;
+  season?: number;
+  episode?: number;
+  flush?: boolean;
+}
 
 interface ProfileContextType {
   currentProfile: UserProfile;
@@ -34,11 +44,16 @@ interface ProfileContextType {
   rateMedia: (mediaId: string, rating: 'like' | 'dislike' | 'neutral') => Promise<void>;
   getMediaRating: (mediaId: string) => 'like' | 'dislike' | 'neutral';
   updateWatchProgress: (
-    mediaId: string,
+    mediaOrId: MediaItem | string,
     progressPercentage: number,
-    season?: number,
+    seasonOrOpts?: number | WatchProgressUpdateOptions,
     episode?: number
   ) => Promise<void>;
+  getWatchProgressForMedia: (
+    media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>,
+    season?: number,
+    episode?: number
+  ) => WatchHistoryEntry | undefined;
   activeMood: string | undefined;
   setActiveMood: (mood: string | undefined) => void;
 }
@@ -77,6 +92,33 @@ function sanitizeStringArray(arr: string[] | undefined, maxItems: number): strin
     .slice(0, maxItems);
 }
 
+function sanitizeSafeMediaUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 400) return undefined;
+  if (trimmed.startsWith('/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 400);
+    }
+  } catch {}
+  return undefined;
+}
+
+export function doesWatchHistoryMatchMedia(
+  entry: WatchHistoryEntry,
+  media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>
+): boolean {
+  const keys = getMediaCanonicalKeys(media);
+  if (keys.includes(entry.mediaId)) return true;
+  if (media.tmdbId && entry.tmdbId && media.tmdbId === entry.tmdbId) {
+    if (!entry.type || entry.type === media.type) return true;
+  }
+  if (media.imdbId && entry.imdbId && media.imdbId === entry.imdbId) return true;
+  return false;
+}
+
 function sanitizeWatchHistory(
   history: UserProfile['watchHistory'] | undefined
 ): UserProfile['watchHistory'] {
@@ -85,16 +127,41 @@ function sanitizeWatchHistory(
     .filter((entry) => entry && typeof entry.mediaId === 'string' && entry.mediaId.trim().length > 0)
     .slice(0, 200)
     .map((entry) => {
-      const cleaned: UserProfile['watchHistory'][number] = {
+      const cleaned: WatchHistoryEntry = {
         mediaId: String(entry.mediaId).slice(0, 128),
         watchedAt: Number.isFinite(entry.watchedAt) ? entry.watchedAt : Date.now(),
         progressPercentage: Math.max(0, Math.min(100, Math.round(Number(entry.progressPercentage) || 0))),
       };
+      if (typeof entry.currentTimeSeconds === 'number' && Number.isFinite(entry.currentTimeSeconds) && entry.currentTimeSeconds >= 0) {
+        cleaned.currentTimeSeconds = Math.min(86400, Math.floor(entry.currentTimeSeconds));
+      }
+      if (typeof entry.durationSeconds === 'number' && Number.isFinite(entry.durationSeconds) && entry.durationSeconds > 0) {
+        cleaned.durationSeconds = Math.min(86400, Math.floor(entry.durationSeconds));
+      }
       if (typeof entry.season === 'number' && Number.isFinite(entry.season)) {
         cleaned.season = Math.max(1, Math.floor(entry.season));
       }
       if (typeof entry.episode === 'number' && Number.isFinite(entry.episode)) {
         cleaned.episode = Math.max(1, Math.floor(entry.episode));
+      }
+      if (typeof entry.tmdbId === 'number' && Number.isFinite(entry.tmdbId) && entry.tmdbId > 0) {
+        cleaned.tmdbId = Math.floor(entry.tmdbId);
+      }
+      if (typeof entry.imdbId === 'string' && entry.imdbId.trim()) {
+        cleaned.imdbId = entry.imdbId.trim().slice(0, 32);
+      }
+      if (typeof entry.title === 'string' && entry.title.trim()) {
+        cleaned.title = entry.title.trim().slice(0, 150);
+      }
+      if (entry.type === 'movie' || entry.type === 'series') {
+        cleaned.type = entry.type;
+      }
+      const cleanPoster = sanitizeSafeMediaUrl(entry.posterUrl);
+      if (cleanPoster) cleaned.posterUrl = cleanPoster;
+      const cleanBackdrop = sanitizeSafeMediaUrl(entry.backdropUrl);
+      if (cleanBackdrop) cleaned.backdropUrl = cleanBackdrop;
+      if (typeof entry.year === 'number' && Number.isFinite(entry.year) && entry.year > 1800) {
+        cleaned.year = Math.floor(entry.year);
       }
       return cleaned;
     });
@@ -131,6 +198,8 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [activeMood, setActiveMood] = useState<string | undefined>(undefined);
 
   const bootstrappingUidRef = useRef<string | null>(null);
+  const lastCloudSyncAtRef = useRef<number>(0);
+  const latestWatchHistoryMapRef = useRef<Record<string, WatchHistoryEntry[]>>({});
 
   // Sync guest profiles to localStorage when not using cloud
   useEffect(() => {
@@ -256,6 +325,9 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
         });
         latestProfiles = nextProfiles;
+        for (const p of nextProfiles) {
+          latestWatchHistoryMapRef.current[p.id] = p.watchHistory;
+        }
         setCloudProfiles(nextProfiles);
         setIsLoadingProfiles(false);
         void maybeBootstrapAccount();
@@ -516,29 +588,104 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return 'neutral';
   };
 
-  const updateWatchProgress = async (
-    mediaId: string,
-    progressPercentage: number,
+  const getWatchProgressForMedia = (
+    media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>,
     season?: number,
     episode?: number
+  ): WatchHistoryEntry | undefined => {
+    const match = currentProfile.watchHistory.find((entry) =>
+      doesWatchHistoryMatchMedia(entry, media)
+    );
+    if (!match) return undefined;
+    if (
+      media.type === 'series' &&
+      typeof season === 'number' &&
+      typeof episode === 'number' &&
+      ((match.season || 1) !== season || (match.episode || 1) !== episode)
+    ) {
+      return undefined;
+    }
+    return match;
+  };
+
+  const updateWatchProgress = async (
+    mediaOrId: MediaItem | string,
+    progressPercentage: number,
+    seasonOrOpts?: number | WatchProgressUpdateOptions,
+    episodeArg?: number
   ) => {
-    const cleanId = String(mediaId).slice(0, 128);
-    const history = currentProfile.watchHistory.filter((h) => h.mediaId !== cleanId);
-    history.unshift({
+    const opts: WatchProgressUpdateOptions =
+      typeof seasonOrOpts === 'object' && seasonOrOpts !== null
+        ? seasonOrOpts
+        : { season: seasonOrOpts, episode: episodeArg };
+
+    const mediaObj = typeof mediaOrId === 'string' ? opts.media : mediaOrId;
+    const rawId = typeof mediaOrId === 'string' ? mediaOrId : mediaOrId.id;
+    const cleanId = String(rawId).slice(0, 128);
+    const season = opts.season;
+    const episode = opts.episode;
+    const now = Date.now();
+
+    const activeProfileId = currentProfile.id;
+    const baseHistory =
+      latestWatchHistoryMapRef.current[activeProfileId] ?? currentProfile.watchHistory;
+
+    const existingMatch = mediaObj
+      ? baseHistory.find((h) => doesWatchHistoryMatchMedia(h, mediaObj))
+      : baseHistory.find((h) => h.mediaId === cleanId);
+
+    const remainingHistory = mediaObj
+      ? baseHistory.filter((h) => !doesWatchHistoryMatchMedia(h, mediaObj))
+      : baseHistory.filter((h) => h.mediaId !== cleanId);
+
+    const newEntry: WatchHistoryEntry = {
       mediaId: cleanId,
-      watchedAt: Date.now(),
+      watchedAt: now,
       progressPercentage,
-      season,
-      episode,
-    });
-    const boundedHistory = sanitizeWatchHistory(history);
+      currentTimeSeconds:
+        typeof opts.currentTimeSeconds === 'number'
+          ? opts.currentTimeSeconds
+          : existingMatch?.currentTimeSeconds,
+      durationSeconds:
+        typeof opts.durationSeconds === 'number'
+          ? opts.durationSeconds
+          : existingMatch?.durationSeconds,
+      season: typeof season === 'number' ? season : existingMatch?.season,
+      episode: typeof episode === 'number' ? episode : existingMatch?.episode,
+      tmdbId: mediaObj?.tmdbId ?? existingMatch?.tmdbId,
+      imdbId: mediaObj?.imdbId ?? existingMatch?.imdbId,
+      title: mediaObj?.title ?? existingMatch?.title,
+      type: mediaObj?.type ?? existingMatch?.type,
+      posterUrl: mediaObj?.posterUrl ?? existingMatch?.posterUrl,
+      backdropUrl: mediaObj?.backdropUrl ?? existingMatch?.backdropUrl,
+      year: mediaObj?.year ?? existingMatch?.year,
+    };
+
+    const boundedHistory = sanitizeWatchHistory([newEntry, ...remainingHistory]);
+    latestWatchHistoryMapRef.current[activeProfileId] = boundedHistory;
 
     if (canUseCloud && user) {
       if (cloudProfiles.length === 0) return;
-      const targetPath = `users/${user.uid}/profiles/${currentProfile.id}`;
+      // Optimistically reflect progress immediately in client state so UI reacts instantaneously
+      setCloudProfiles((prev) =>
+        prev.map((p) => (p.id === activeProfileId ? { ...p, watchHistory: boundedHistory } : p))
+      );
+
+      const shouldSyncCloud =
+        Boolean(opts.flush) ||
+        progressPercentage >= 98 ||
+        progressPercentage <= 0 ||
+        now - lastCloudSyncAtRef.current >= 12000;
+
+      if (!shouldSyncCloud) {
+        return;
+      }
+
+      lastCloudSyncAtRef.current = now;
+      const targetPath = `users/${user.uid}/profiles/${activeProfileId}`;
       try {
         await setDoc(
-          doc(db, 'users', user.uid, 'profiles', currentProfile.id),
+          doc(db, 'users', user.uid, 'profiles', activeProfileId),
           {
             watchHistory: boundedHistory,
             updatedAt: serverTimestamp(),
@@ -552,7 +699,7 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     setGuestProfiles((prev) =>
-      prev.map((p) => (p.id === currentProfile.id ? { ...p, watchHistory: boundedHistory } : p))
+      prev.map((p) => (p.id === activeProfileId ? { ...p, watchHistory: boundedHistory } : p))
     );
   };
 
@@ -572,6 +719,7 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
         rateMedia,
         getMediaRating,
         updateWatchProgress,
+        getWatchProgressForMedia,
         activeMood,
         setActiveMood,
       }}

@@ -6,6 +6,7 @@ import { useProfile } from '../../context/ProfileContext';
 import {
   generateStreamSource,
   prefetchLiveServerSources,
+  getSavedResumeSeconds,
 } from '../../services/videoProviderService';
 import { prewarmStreamUrl } from '../../utils/adBlocker';
 
@@ -16,6 +17,7 @@ interface MediaCardProps {
   onDownload: (media: MediaItem) => void;
   showMatchScore?: boolean;
   showReleaseDate?: boolean;
+  hideProgressBar?: boolean;
 }
 
 export const MediaCard: React.FC<MediaCardProps> = ({
@@ -23,14 +25,28 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   onSelect,
   onPlay,
   onDownload,
+  hideProgressBar = false,
 }) => {
   const { isMediaDownloaded } = useOffline();
-  const { isInWatchlist, toggleWatchlist } = useProfile();
+  const { isInWatchlist, toggleWatchlist, getWatchProgressForMedia } = useProfile();
 
   const isDownloaded = isMediaDownloaded(media.id);
   const inWatchlist = isInWatchlist(media.id);
   const hasRealRating = typeof media.imdbScore === 'number' && media.imdbScore > 0;
   const typeLabel = media.type === 'series' ? 'SERIES' : 'MOVIE';
+
+  const watchEntry = getWatchProgressForMedia(media);
+  const savedSec = getSavedResumeSeconds(media, watchEntry?.season || 1, watchEntry?.episode || 1);
+  const watchPct =
+    watchEntry && watchEntry.progressPercentage >= 98
+      ? 0
+      : watchEntry && watchEntry.progressPercentage > 0
+        ? Math.min(97, Math.max(4, watchEntry.progressPercentage))
+        : savedSec > 5
+          ? media.durationMinutes
+            ? Math.min(97, Math.max(4, Math.round((savedSec / (media.durationMinutes * 60)) * 100)))
+            : 12
+          : 0;
 
   const handlePrefetch = () => {
     prefetchLiveServerSources(media);
@@ -89,6 +105,16 @@ export const MediaCard: React.FC<MediaCardProps> = ({
             {typeLabel}
           </span>
         </div>
+
+        {/* Bottom Watch Progress Bar */}
+        {!hideProgressBar && watchPct > 0 && (
+          <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/60 z-10 pointer-events-none">
+            <div
+              className="h-full bg-rose-600 transition-all"
+              style={{ width: `${watchPct}%` }}
+            />
+          </div>
+        )}
 
         {/* 1-Click Play Hover Overlay */}
         <div className="absolute inset-0 z-20 bg-black/55 backdrop-blur-[2px] opacity-0 group-hover:opacity-100 transition-opacity duration-150 flex flex-col items-center justify-center gap-3 p-3">

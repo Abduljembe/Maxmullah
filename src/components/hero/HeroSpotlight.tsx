@@ -2,9 +2,13 @@ import React, { useState, useEffect } from 'react';
 import { Play, Download, Info, HardDrive, ChevronLeft, ChevronRight, Star } from 'lucide-react';
 import { MediaItem } from '../../types';
 import { useOffline } from '../../context/OfflineContext';
+import { useProfile } from '../../context/ProfileContext';
 import {
   generateStreamSource,
   prefetchLiveServerSources,
+  getSavedResumeSeconds,
+  getVidLinkResumeSeconds,
+  formatResumeTime,
 } from '../../services/videoProviderService';
 import { prewarmStreamUrl } from '../../utils/adBlocker';
 
@@ -54,6 +58,7 @@ export const HeroSpotlight: React.FC<HeroSpotlightProps> = ({
   }, [currentItem]);
 
   const { isMediaDownloaded } = useOffline();
+  const { getWatchProgressForMedia } = useProfile();
 
   if (!currentItem) return null;
 
@@ -69,6 +74,17 @@ export const HeroSpotlight: React.FC<HeroSpotlightProps> = ({
 
   const isDownloaded = isMediaDownloaded(currentItem.id);
   const hasRealRating = typeof currentItem.imdbScore === 'number' && currentItem.imdbScore > 0;
+  const watchEntry = getWatchProgressForMedia(currentItem);
+  const heroSeason = watchEntry?.season || 1;
+  const heroEpisode = watchEntry?.episode || 1;
+  const heroResumeSec = Math.max(
+    getSavedResumeSeconds(currentItem, heroSeason, heroEpisode),
+    getVidLinkResumeSeconds(currentItem, heroSeason, heroEpisode),
+    watchEntry && watchEntry.progressPercentage < 98 ? watchEntry.currentTimeSeconds || 0 : 0
+  );
+  const hasHeroResume =
+    heroResumeSec > 5 ||
+    Boolean(watchEntry && watchEntry.progressPercentage > 0 && watchEntry.progressPercentage < 98);
 
   return (
     <div
@@ -158,7 +174,13 @@ export const HeroSpotlight: React.FC<HeroSpotlightProps> = ({
               className="flex items-center gap-2 px-7 py-3.5 rounded-xl bg-white text-slate-950 hover:bg-slate-200 font-extrabold text-sm transition-all shadow-xl cursor-pointer whitespace-nowrap"
             >
               <Play className="w-4 h-4 fill-current" />
-              <span>Play</span>
+              <span>
+                {hasHeroResume
+                  ? heroResumeSec > 5
+                    ? `Resume · ${formatResumeTime(heroResumeSec)}`
+                    : 'Resume'
+                  : 'Play'}
+              </span>
             </button>
 
             <button

@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { MediaItem, StreamingPlatform } from './types';
 import { MEDIA_CATALOG } from './data/mediaData';
-import { ProfileProvider, useProfile } from './context/ProfileContext';
+import { ProfileProvider, useProfile, doesWatchHistoryMatchMedia } from './context/ProfileContext';
 import { OfflineProvider, useOffline } from './context/OfflineContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
@@ -55,11 +55,14 @@ import { getBecauseYouWatched } from './utils/recommendationEngine';
 import { installAdShield } from './utils/adBlocker';
 import {
   getVidLinkProgressMap,
+  getMediaCanonicalKeys,
+  getSavedResumeSeconds,
+  formatResumeTime,
   VidLinkMediaProgressEntry,
 } from './services/videoProviderService';
 
 function MainAppContent() {
-  const { currentProfile, activeMood } = useProfile();
+  const { currentProfile, activeMood, getWatchProgressForMedia } = useProfile();
   const { isOffline } = useOffline();
 
   // Install anti-ad shield & sync TMDB /3/configuration on application boot
@@ -117,6 +120,8 @@ function MainAppContent() {
     media: MediaItem;
     seasonNum?: number;
     episodeNum?: number;
+    startOver?: boolean;
+    preferOffline?: boolean;
   } | null>(null);
 
   // Target series for choosing season & episode before playing
@@ -134,23 +139,28 @@ function MainAppContent() {
   const [showSearch, setShowSearch] = useState(false);
   const [downloadToast, setDownloadToast] = useState<string | null>(null);
 
-  // Handler for playing media: auto-resumes where user left off (VidLink progress + Profile history)
-  const handlePlayMedia = (media: MediaItem, seasonNum?: number, episodeNum?: number) => {
+  // Handler for playing media: auto-resumes where user left off (Profile history + VidLink progress)
+  const handlePlayMedia = (
+    media: MediaItem,
+    seasonNum?: number,
+    episodeNum?: number,
+    startOver = false
+  ) => {
     let sNum = seasonNum;
     let eNum = episodeNum;
 
-    // Check VidLink Continue Watching progress first, then profile watchHistory
+    // Resolve last watched season & episode cleanly for series when not explicitly chosen
     if (media.type === 'series' && (!sNum || !eNum)) {
-      const vlEntry = media.tmdbId ? vidLinkProgressMap[String(media.tmdbId)] : undefined;
-      if (vlEntry?.last_season_watched && vlEntry?.last_episode_watched) {
-        sNum = parseInt(vlEntry.last_season_watched, 10) || sNum;
-        eNum = parseInt(vlEntry.last_episode_watched, 10) || eNum;
+      const historyItem = getWatchProgressForMedia(media);
+      if (historyItem?.season && historyItem?.episode) {
+        sNum = historyItem.season;
+        eNum = historyItem.episode;
       }
       if (!sNum || !eNum) {
-        const historyItem = currentProfile.watchHistory.find((h) => h.mediaId === media.id);
-        if (historyItem && historyItem.season && historyItem.episode) {
-          sNum = historyItem.season;
-          eNum = historyItem.episode;
+        const vlEntry = media.tmdbId ? vidLinkProgressMap[String(media.tmdbId)] : undefined;
+        if (vlEntry?.last_season_watched && vlEntry?.last_episode_watched) {
+          sNum = parseInt(vlEntry.last_season_watched, 10) || sNum;
+          eNum = parseInt(vlEntry.last_episode_watched, 10) || eNum;
         }
       }
     }
@@ -159,6 +169,7 @@ function MainAppContent() {
       media,
       seasonNum: sNum || 1,
       episodeNum: eNum || 1,
+      startOver,
     });
   };
 
@@ -292,19 +303,108 @@ function MainAppContent() {
     return platformFilteredCatalog.filter((m) => m.type === 'series');
   }, [platformFilteredCatalog]);
 
-  const vidLinkContinueWatching = useMemo(() => {
-    const entries = Object.values(vidLinkProgressMap)
-      .filter((entry) => entry && entry.progress && entry.progress.duration > 0)
-      .sort((a, b) => (b.last_updated || 0) - (a.last_updated || 0))
-      .slice(0, 12);
+  const continueWatchingItems = useMemo(() => {
+    const fallbackSvg =
+      'data:image/svg+xml;utf8,' +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#0e121b"/><rect x="150" y="250" width="100" height="100" rx="20" fill="#1e293b"/><polygon points="188,280 188,320 222,300" fill="#e11d48"/></svg>'
+      );
 
-    return entries.map((entry) => {
+    interface ContinueWatchingCardItem {
+      media: MediaItem;
+      pct: number;
+      season: number;
+      episode: number;
+      resumeSec: number;
+      updatedAt: number;
+    }
+
+    const collected: ContinueWatchingCardItem[] = [];
+    const seenKeys = new Set<string>();
+
+    const registerMediaKeys = (item: MediaItem) => {
+      for (const k of getMediaCanonicalKeys(item)) {
+        seenKeys.add(k);
+      }
+    };
+
+    const hasSeenMedia = (item: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>) =>
+      getMediaCanonicalKeys(item).some((k) => seenKeys.has(k));
+
+    // 1. Primary source: User Profile watchHistory (covers Native HLS/MP4, Cloud Sync, and Embeds)
+    const sortedProfileHistory = [...currentProfile.watchHistory].sort(
+      (a, b) => (b.watchedAt || 0) - (a.watchedAt || 0)
+    );
+
+    for (const entry of sortedProfileHistory) {
+      const season = entry.season || 1;
+      const episode = entry.episode || 1;
+      const existing = catalog.find((m) => doesWatchHistoryMatchMedia(entry, m));
+
+      const tmdbFromId = entry.mediaId.match(/^tmdb-(?:movie|tv)-(\d+)$/i)?.[1];
+      const resolvedTmdbId = entry.tmdbId || (tmdbFromId ? parseInt(tmdbFromId, 10) : undefined);
+      const inferredType =
+        entry.type ||
+        (entry.mediaId.startsWith('tmdb-tv-') || entry.season ? 'series' : 'movie');
+
+      const mediaItem: MediaItem | null =
+        existing ||
+        (entry.title
+          ? {
+              id: entry.mediaId,
+              tmdbId: resolvedTmdbId,
+              imdbId: entry.imdbId,
+              title: entry.title,
+              type: inferredType,
+              year: entry.year || 2025,
+              rating: inferredType === 'series' ? 'TV-14' : 'PG-13',
+              imdbScore: 0,
+              rottenTomatoesScore: 0,
+              duration: inferredType === 'series' ? 'Series' : 'Feature',
+              genres: ['Drama'],
+              platforms: ['Netflix'],
+              primaryPlatform: 'Netflix',
+              description: '',
+              tagline: '',
+              cast: [],
+              posterUrl: entry.posterUrl || fallbackSvg,
+              backdropUrl: entry.backdropUrl || entry.posterUrl || fallbackSvg,
+              videoPreviewUrl: '',
+              audioTracks: ['English'],
+              subtitles: ['English'],
+              features: ['HD'],
+              moodTags: [],
+            }
+          : null);
+
+      if (!mediaItem || hasSeenMedia(mediaItem)) continue;
+
+      const localSavedSec = getSavedResumeSeconds(mediaItem, season, episode);
+      const resumeSec = Math.max(entry.currentTimeSeconds || 0, localSavedSec);
+      const isFinished = entry.progressPercentage >= 98;
+      if (isFinished || (entry.progressPercentage <= 0 && resumeSec <= 5)) {
+        continue;
+      }
+
+      const pct = Math.min(97, Math.max(2, entry.progressPercentage || 5));
+      registerMediaKeys(mediaItem);
+      collected.push({
+        media: mediaItem,
+        pct,
+        season,
+        episode,
+        resumeSec,
+        updatedAt: entry.watchedAt || 0,
+      });
+    }
+
+    // 2. Fallback source: VidLink MEDIA_DATA entries not yet reflected in watchHistory
+    const vlEntries = Object.values(vidLinkProgressMap)
+      .filter((entry) => entry && entry.progress && entry.progress.duration > 0)
+      .sort((a, b) => (b.last_updated || 0) - (a.last_updated || 0));
+
+    for (const entry of vlEntries) {
       const existing = catalog.find((m) => m.tmdbId === entry.id || m.id === String(entry.id));
-      const fallbackSvg =
-        'data:image/svg+xml;utf8,' +
-        encodeURIComponent(
-          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#0e121b"/><rect x="150" y="250" width="100" height="100" rx="20" fill="#1e293b"/><polygon points="188,280 188,320 222,300" fill="#e11d48"/></svg>'
-        );
       const poster =
         (entry.poster_path ? buildTMDBImageUrl(entry.poster_path, 'poster', 'w500') : '') ||
         existing?.posterUrl ||
@@ -339,18 +439,30 @@ function MainAppContent() {
         moodTags: [],
       };
 
-      const pct = Math.min(
-        100,
-        Math.max(1, Math.round((entry.progress.watched / entry.progress.duration) * 100))
-      );
+      if (hasSeenMedia(mediaItem)) continue;
+
+      const rawPct = Math.round((entry.progress.watched / entry.progress.duration) * 100);
+      if (rawPct >= 98 || entry.progress.watched <= 5) continue;
+
+      const pct = Math.min(97, Math.max(2, rawPct));
       const season = entry.last_season_watched ? parseInt(entry.last_season_watched, 10) || 1 : 1;
       const episode = entry.last_episode_watched
         ? parseInt(entry.last_episode_watched, 10) || 1
         : 1;
 
-      return { media: mediaItem, pct, season, episode };
-    });
-  }, [vidLinkProgressMap, catalog]);
+      registerMediaKeys(mediaItem);
+      collected.push({
+        media: mediaItem,
+        pct,
+        season,
+        episode,
+        resumeSec: Math.floor(entry.progress.watched),
+        updatedAt: entry.last_updated || 0,
+      });
+    }
+
+    return collected.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 15);
+  }, [currentProfile.watchHistory, vidLinkProgressMap, catalog]);
 
   return (
     <div className="min-h-screen bg-[#080A0F] text-slate-100 flex flex-col font-sans selection:bg-rose-600 selection:text-white">
@@ -381,7 +493,7 @@ function MainAppContent() {
           <DownloadsView
             catalog={catalog}
             onPlayDownloaded={(media, seasonNum, episodeNum) =>
-              setPlayingMedia({ media, seasonNum, episodeNum })
+              setPlayingMedia({ media, seasonNum, episodeNum, preferOffline: true })
             }
             onDownloadItem={(media, seasonNum, episodeNum) =>
               setDownloadTarget({ media, seasonNum, episodeNum })
@@ -402,8 +514,8 @@ function MainAppContent() {
               onExploreSeries={() => setCurrentTab('series')}
             />
 
-            {/* Continue Watching (Synced Live with VidLink MEDIA_DATA) */}
-            {vidLinkContinueWatching.length > 0 && (
+            {/* Continue Watching (Unified Profile Watch History + Cloud Sync + VidLink Progress) */}
+            {continueWatchingItems.length > 0 && (
               <div className="w-full px-4 sm:px-8 md:px-12 lg:px-16 xl:px-20 max-w-[2400px] mx-auto space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xl sm:text-2xl font-black text-white font-display tracking-tight">
@@ -411,7 +523,7 @@ function MainAppContent() {
                   </h2>
                 </div>
                 <div className="flex gap-3.5 overflow-x-auto pb-2 no-scrollbar">
-                  {vidLinkContinueWatching.map(({ media, pct, season, episode }) => (
+                  {continueWatchingItems.map(({ media, pct, season, episode, resumeSec }) => (
                     <div
                       key={`cw-${media.id}-${media.tmdbId || ''}`}
                       className="shrink-0 w-40 sm:w-44 space-y-1.5"
@@ -419,13 +531,18 @@ function MainAppContent() {
                       <div className="relative">
                         <MediaCard
                           media={media}
+                          hideProgressBar
                           onSelect={setSelectedMedia}
                           onPlay={(m) => handlePlayMedia(m, season, episode)}
                           onDownload={(m) => setDownloadTarget({ media: m, seasonNum: season, episodeNum: episode })}
                         />
-                        {media.type === 'series' && (
-                          <div className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white border border-white/15">
-                            S{season} E{episode}
+                        {(media.type === 'series' || resumeSec > 5) && (
+                          <div className="pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-bold text-white border border-white/15 tabular-nums">
+                            {media.type === 'series' && resumeSec > 5
+                              ? `S${season} E${episode} · ${formatResumeTime(resumeSec)}`
+                              : media.type === 'series'
+                                ? `S${season} E${episode}`
+                                : formatResumeTime(resumeSec)}
                           </div>
                         )}
                       </div>
@@ -566,8 +683,8 @@ function MainAppContent() {
         <MediaDetailModal
           media={selectedMedia}
           onClose={() => setSelectedMedia(null)}
-          onPlay={(seasonNum, episodeNum) => {
-            handlePlayMedia(selectedMedia, seasonNum, episodeNum);
+          onPlay={(seasonNum, episodeNum, startOver) => {
+            handlePlayMedia(selectedMedia, seasonNum, episodeNum, startOver);
             setSelectedMedia(null);
           }}
           onOpenDownload={(seasonNum, episodeNum) => {
@@ -611,6 +728,8 @@ function MainAppContent() {
           media={playingMedia.media}
           seasonNumber={playingMedia.seasonNum}
           episodeNumber={playingMedia.episodeNum}
+          startOver={playingMedia.startOver}
+          preferOffline={playingMedia.preferOffline}
           onClose={() => setPlayingMedia(null)}
           onSelectEpisode={(sNum, eNum) => {
             setPlayingMedia({ media: playingMedia.media, seasonNum: sNum, episodeNum: eNum });
@@ -634,7 +753,7 @@ function MainAppContent() {
                   })`
                 : '';
             setDownloadToast(
-              `Downloading "${title}${detail}" to Device & Offline Vault!`
+              `Downloading "${title}${detail}" — check My Downloads for live progress.`
             );
             setTimeout(() => setDownloadToast(null), 4500);
           }}

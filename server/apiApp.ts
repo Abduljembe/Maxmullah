@@ -2251,48 +2251,57 @@ export function createApiApp(existingApp?: express.Express): express.Express {
 
   app.get('/api/download-stream', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const rawRef = typeof req.query.ref === 'string' ? req.query.ref.trim() : '';
+    const requestedQuality =
+      typeof req.query.quality === 'string' ? req.query.quality.trim().toLowerCase() : '1080p';
     const rawFilename =
       typeof req.query.filename === 'string' ? req.query.filename : 'MullahMax_Video.mp4';
     const isCheckOnly = req.query.check === '1';
 
     const parsedUrl = isAllowedRemoteUrl(rawUrl);
-    if (!parsedUrl) {
+    const parsedRef = rawRef ? isAllowedRemoteUrl(rawRef) : null;
+    if (!parsedUrl || (rawRef && !parsedRef)) {
       res.status(400).json({ error: 'Please provide a valid public http(s) video stream URL.' });
       return;
     }
 
     const safeFilename = sanitizeDownloadFilename(rawFilename);
+    const effectiveReferer = parsedRef ? parsedRef.toString() : `${parsedUrl.origin}/`;
+    const effectiveOrigin = parsedRef ? parsedRef.origin : parsedUrl.origin;
     const isHlsPlaylist = /\.m3u8(\?|$)/i.test(parsedUrl.toString());
 
+    const baseHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Referer: effectiveReferer,
+      Origin: effectiveOrigin,
+    };
+
     try {
-      const probeRes = await fetch(parsedUrl.toString(), {
+      let targetUrl = parsedUrl;
+      let probeRes = await fetch(targetUrl.toString(), {
         method: isHlsPlaylist ? 'GET' : 'HEAD',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Referer: `${parsedUrl.origin}/`,
-        },
+        headers: baseHeaders,
         signal: AbortSignal.timeout(12000),
       });
 
       if (!probeRes.ok) {
-        const fallbackProbe = await fetch(parsedUrl.toString(), {
+        const fallbackProbe = await fetch(targetUrl.toString(), {
           method: 'GET',
           headers: {
+            ...baseHeaders,
             Range: 'bytes=0-1',
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            Referer: `${parsedUrl.origin}/`,
           },
           signal: AbortSignal.timeout(12000),
         });
 
-        if (!fallbackProbe.ok) {
+        if (!fallbackProbe.ok && fallbackProbe.status !== 206) {
           res.status(422).json({
             error: `Stream server returned HTTP ${fallbackProbe.status} for this link.`,
           });
           return;
         }
+        probeRes = fallbackProbe;
       }
 
       const contentType = (probeRes.headers.get('content-type') || '').toLowerCase();
@@ -2310,19 +2319,77 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         contentType.includes('vnd.apple.mpegurl');
 
       if (isCheckOnly) {
-        res.json({ ok: true, mode: detectedHls ? 'hls' : 'direct', filename: safeFilename });
+        const contentLen = Number(probeRes.headers.get('content-length') || '0');
+        res.json({
+          ok: true,
+          mode: detectedHls ? 'hls' : 'direct',
+          filename: safeFilename,
+          contentLength: Number.isFinite(contentLen) && contentLen > 0 ? contentLen : undefined,
+        });
         return;
       }
 
       if (detectedHls) {
+        // If this is a master playlist, pick the single variant matching requestedQuality cleanly
+        try {
+          const playlistBody = probeRes.body ? await probeRes.text() : '';
+          if (playlistBody.includes('#EXT-X-STREAM-INF')) {
+            const lines = playlistBody.split(/\r?\n/);
+            const targetH =
+              requestedQuality === '4k' ? 2160 : requestedQuality === '720p' ? 720 : 1080;
+            const variants: Array<{ uri: string; height: number; bandwidth: number }> = [];
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i].trim();
+              if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+              const resMatch = line.match(/RESOLUTION=\d+x(\d+)/i);
+              const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+              const height = resMatch ? parseInt(resMatch[1], 10) : 0;
+              const bandwidth = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+              let nextUri = '';
+              for (let j = i + 1; j < lines.length; j++) {
+                const cand = lines[j].trim();
+                if (!cand || cand.startsWith('#')) continue;
+                nextUri = cand;
+                break;
+              }
+              if (nextUri) {
+                variants.push({ uri: nextUri, height, bandwidth });
+              }
+            }
+            if (variants.length > 0) {
+              variants.sort((a, b) => {
+                const diffA = Math.abs((a.height || 1080) - targetH);
+                const diffB = Math.abs((b.height || 1080) - targetH);
+                if (diffA !== diffB) return diffA - diffB;
+                return b.bandwidth - a.bandwidth;
+              });
+              const chosen = isAllowedRemoteUrl(new URL(variants[0].uri, targetUrl).toString());
+              if (chosen) {
+                targetUrl = chosen;
+              }
+            }
+          }
+        } catch {
+          // Fall back to original targetUrl cleanly
+        }
+
+        const headerStr =
+          `Referer: ${effectiveReferer}\r\n` +
+          `Origin: ${effectiveOrigin}\r\n` +
+          `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\r\n`;
+
         const ffmpeg = spawn('ffmpeg', [
           '-loglevel',
           'error',
           '-y',
           '-headers',
-          `Referer: ${parsedUrl.origin}/\r\nUser-Agent: Mozilla/5.0\r\n`,
+          headerStr,
           '-i',
-          parsedUrl.toString(),
+          targetUrl.toString(),
+          '-map',
+          '0:v:0?',
+          '-map',
+          '0:a:0?',
           '-c',
           'copy',
           '-bsf:a',
@@ -2335,6 +2402,7 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         ]);
 
         let downloadHeadersSet = false;
+        let stderrBuffer = '';
         const ensureDownloadHeaders = () => {
           if (downloadHeadersSet || res.headersSent) return;
           downloadHeadersSet = true;
@@ -2350,13 +2418,23 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         });
 
         ffmpeg.stderr.on('data', (chunk) => {
-          console.warn('[ffmpeg download-stream]', String(chunk).trim());
+          const text = String(chunk).trim();
+          stderrBuffer = `${stderrBuffer} ${text}`.slice(-500);
+          console.warn('[ffmpeg download-stream]', text);
         });
 
         ffmpeg.on('error', (err) => {
           console.error('[ffmpeg spawn error]', err);
           if (!res.headersSent) {
             res.status(501).json({ error: 'HLS remuxing is unavailable in this environment.' });
+          }
+        });
+
+        ffmpeg.on('close', (code) => {
+          if (code !== 0 && !res.headersSent) {
+            res.status(502).json({
+              error: stderrBuffer.trim() || `HLS download failed with code ${code}.`,
+            });
           }
         });
 
@@ -2367,22 +2445,18 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         return;
       }
 
-      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Cache-Control', 'no-store');
-
-      const upstream = await fetch(parsedUrl.toString(), {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          Referer: `${parsedUrl.origin}/`,
-        },
+      const upstream = await fetch(targetUrl.toString(), {
+        headers: baseHeaders,
       });
 
       if (!upstream.ok || !upstream.body) {
         res.status(422).json({ error: `Unable to fetch stream (HTTP ${upstream.status}).` });
         return;
       }
+
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'no-store');
 
       const contentLength = upstream.headers.get('content-length');
       if (contentLength) {

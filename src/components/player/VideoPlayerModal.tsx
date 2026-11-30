@@ -34,6 +34,7 @@ import {
   saveResumeSeconds,
   getVidLinkResumeSeconds,
   saveVidLinkMediaData,
+  formatResumeTime,
   isLikelyAnime,
   buildProxiedMediaUrl,
   isNestedPreviewFrame,
@@ -44,6 +45,8 @@ interface VideoPlayerModalProps {
   media: MediaItem;
   seasonNumber?: number;
   episodeNumber?: number;
+  startOver?: boolean;
+  preferOffline?: boolean;
   onClose: () => void;
   onSelectEpisode?: (seasonNum: number, episodeNum: number) => void;
 }
@@ -94,6 +97,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   media,
   seasonNumber = 1,
   episodeNumber = 1,
+  startOver = false,
+  preferOffline = false,
   onClose,
   onSelectEpisode,
 }) => {
@@ -102,18 +107,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const resumeAppliedRef = useRef<boolean>(false);
+  const initialSeekRef = useRef<number>(0);
+  const embedLastPosRef = useRef<{
+    cur: number;
+    dur: number;
+    season: number;
+    episode: number;
+  } | null>(null);
   const controlsTimeoutRef = useRef<number | null>(null);
   const lastSavedProgressSecRef = useRef<number>(0);
   const resolvedIdentityRef = useRef<string>('');
   const latestMediaRef = useRef<MediaItem>(media);
   latestMediaRef.current = media;
 
-  const { isMediaDownloaded, getDownloadedMedia, isOffline } = useOffline();
-  const { updateWatchProgress } = useProfile();
+  const { isMediaDownloaded, getDownloadedMedia, getOfflinePlaybackUrl, isOffline } = useOffline();
+  const { updateWatchProgress, getWatchProgressForMedia } = useProfile();
 
   const [currentSeason, setCurrentSeason] = useState<number>(seasonNumber || 1);
   const [currentEpisode, setCurrentEpisode] = useState<number>(episodeNumber || 1);
   const [drawerSeason, setDrawerSeason] = useState<number>(seasonNumber || 1);
+  const [resumedBannerSec, setResumedBannerSec] = useState<number | null>(null);
+  const [offlinePlaybackUrl, setOfflinePlaybackUrl] = useState<string>('');
 
   useEffect(() => {
     if (seasonNumber) {
@@ -125,7 +139,25 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const isDownloaded = isMediaDownloaded(media.id, currentSeason, currentEpisode);
   const downloadedItem = getDownloadedMedia(media.id, currentSeason, currentEpisode);
-  const hasPlayableDownloadedFile = isDirectStreamUrl(downloadedItem?.videoUrl);
+  const hasPlayableDownloadedFile = Boolean(
+    downloadedItem?.hasLocalBlob || isDirectStreamUrl(downloadedItem?.videoUrl)
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!downloadedItem?.id || !downloadedItem.hasLocalBlob) {
+      setOfflinePlaybackUrl('');
+      return;
+    }
+    void getOfflinePlaybackUrl(downloadedItem.id).then((url) => {
+      if (!cancelled) {
+        setOfflinePlaybackUrl(url || '');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [downloadedItem?.id, downloadedItem?.hasLocalBlob, getOfflinePlaybackUrl]);
 
   const buildDirectCandidates = useCallback(
     (
@@ -186,7 +218,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const initialDirectUrl = firstInitialCandidate?.url || '';
 
   const [playerMode, setPlayerMode] = useState<'stream' | 'native' | 'offline'>(() =>
-    isOffline && hasPlayableDownloadedFile
+    (preferOffline || isOffline) && hasPlayableDownloadedFile
       ? 'offline'
       : initialDirectUrl
       ? 'native'
@@ -200,7 +232,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Automatic server resolution & native-first direct HLS/MP4 playback
   const [isResolvingServer, setIsResolvingServer] = useState<boolean>(
     () =>
-      !(isOffline && hasPlayableDownloadedFile) &&
+      !((preferOffline || isOffline) && hasPlayableDownloadedFile) &&
       !initialDirectUrl
   );
   const [serverQueue, setServerQueue] = useState<AnyServerId[]>(() => {
@@ -252,10 +284,28 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState(false);
   const [showServerMenu, setShowServerMenu] = useState(false);
 
+  const computeResumeForEpisode = useCallback(
+    (sNum: number, eNum: number, forceStartOver = false): number => {
+      if (forceStartOver) return 0;
+      const localResume = getSavedResumeSeconds(media, sNum, eNum);
+      const vidLinkResume = getVidLinkResumeSeconds(media, sNum, eNum);
+      const profileEntry = getWatchProgressForMedia(media, sNum, eNum);
+      const profileResume =
+        profileEntry &&
+        profileEntry.progressPercentage < 98 &&
+        typeof profileEntry.currentTimeSeconds === 'number' &&
+        profileEntry.currentTimeSeconds > 5
+          ? Math.floor(profileEntry.currentTimeSeconds)
+          : 0;
+      return Math.max(localResume, vidLinkResume, profileResume);
+    },
+    [media, getWatchProgressForMedia]
+  );
+
   const [startAtSeconds, setStartAtSeconds] = useState<number>(() => {
-    const localResume = getSavedResumeSeconds(media.id, seasonNumber || 1, episodeNumber || 1);
-    const vidLinkResume = getVidLinkResumeSeconds(media, seasonNumber || 1, episodeNumber || 1);
-    return Math.max(localResume, vidLinkResume);
+    const initial = computeResumeForEpisode(seasonNumber || 1, episodeNumber || 1, startOver);
+    initialSeekRef.current = initial;
+    return initial;
   });
 
   const activeServer: AnyServerId = serverQueue[queueIndex] || 'vidsrc_su';
@@ -268,21 +318,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  // Sync saved resume position when changing movie or episode
+  // Sync saved resume position only when opening a different title, episode, or startOver mode
   useEffect(() => {
-    const localResume = getSavedResumeSeconds(media.id, currentSeason, currentEpisode);
-    const vidLinkResume = getVidLinkResumeSeconds(media, currentSeason, currentEpisode);
-    setStartAtSeconds(Math.max(localResume, vidLinkResume));
+    const resumeSec = computeResumeForEpisode(currentSeason, currentEpisode, startOver);
+    initialSeekRef.current = resumeSec;
+    setStartAtSeconds(resumeSec);
     lastSavedProgressSecRef.current = 0;
     resumeAppliedRef.current = false;
-  }, [media, currentSeason, currentEpisode]);
+    embedLastPosRef.current = null;
+    setResumedBannerSec(null);
+  }, [media.id, media.tmdbId, currentSeason, currentEpisode, startOver, computeResumeForEpisode]);
 
-  const mediaIdentityKey = `${media.id}:${media.tmdbId || ''}:${media.imdbId || ''}:${currentSeason}:${currentEpisode}:${isOffline && hasPlayableDownloadedFile ? 'offline' : 'online'}`;
+  useEffect(() => {
+    if (!resumedBannerSec || resumedBannerSec <= 5) return;
+    const t = window.setTimeout(() => setResumedBannerSec(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [resumedBannerSec]);
+
+  const mediaIdentityKey = `${media.id}:${media.tmdbId || ''}:${media.imdbId || ''}:${currentSeason}:${currentEpisode}:${(preferOffline || isOffline) && hasPlayableDownloadedFile ? 'offline' : 'online'}`;
 
   // Automatic backend probe: stops immediately once a working stream/server is resolved for this title/episode
   useEffect(() => {
     const activeMedia = latestMediaRef.current;
-    if (isOffline && hasPlayableDownloadedFile) {
+    if ((preferOffline || isOffline) && hasPlayableDownloadedFile) {
       resolvedIdentityRef.current = mediaIdentityKey;
       setPlayerMode('offline');
       setIsResolvingServer(false);
@@ -388,7 +446,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [mediaIdentityKey, currentSeason, currentEpisode, isOffline, hasPlayableDownloadedFile, providerCfg.subFile, providerCfg.subLabel, providerCfg.vidukiServer, buildDirectCandidates]);
+  }, [mediaIdentityKey, currentSeason, currentEpisode, isOffline, preferOffline, hasPlayableDownloadedFile, providerCfg.subFile, providerCfg.subLabel, providerCfg.vidukiServer, buildDirectCandidates]);
 
   // Never keep the stream embed hidden behind the loading curtain if a subresource tracker stalls onload
   useEffect(() => {
@@ -501,9 +559,82 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, [isResolvingServer, playerMode, activeStreamSource?.url]);
 
+  const persistPlaybackProgress = useCallback(
+    (options?: { flush?: boolean; ended?: boolean }) => {
+      const targetMedia = latestMediaRef.current;
+      let cur = 0;
+      let dur = 0;
+      let sNum = currentSeason;
+      let eNum = currentEpisode;
+
+      if (playerMode === 'native' || playerMode === 'offline') {
+        const video = videoRef.current;
+        if (!video) return;
+        cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      } else if (embedLastPosRef.current) {
+        cur = embedLastPosRef.current.cur;
+        dur = embedLastPosRef.current.dur;
+        sNum = embedLastPosRef.current.season;
+        eNum = embedLastPosRef.current.episode;
+      }
+
+      if (options?.ended || (dur > 30 && cur / dur >= 0.98)) {
+        saveResumeSeconds(targetMedia, 0, sNum, eNum);
+        lastSavedProgressSecRef.current = 0;
+        void updateWatchProgress(targetMedia, 100, {
+          media: targetMedia,
+          currentTimeSeconds: 0,
+          durationSeconds: dur > 0 ? dur : undefined,
+          season: sNum,
+          episode: eNum,
+          flush: true,
+        });
+        return;
+      }
+
+      if (cur > 5) {
+        const pct = dur > 0 ? Math.min(97, Math.max(1, Math.round((cur / dur) * 100))) : 5;
+        saveResumeSeconds(targetMedia, cur, sNum, eNum);
+        lastSavedProgressSecRef.current = cur;
+        void updateWatchProgress(targetMedia, pct, {
+          media: targetMedia,
+          currentTimeSeconds: cur,
+          durationSeconds: dur > 0 ? dur : undefined,
+          season: sNum,
+          episode: eNum,
+          flush: Boolean(options?.flush),
+        });
+      }
+    },
+    [playerMode, currentSeason, currentEpisode, updateWatchProgress]
+  );
+
+  const persistProgressRef = useRef(persistPlaybackProgress);
+  persistProgressRef.current = persistPlaybackProgress;
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      persistProgressRef.current({ flush: true });
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      persistProgressRef.current({ flush: true });
+    };
+  }, []);
+
+  const handleCloseWithFlush = useCallback(() => {
+    persistPlaybackProgress({ flush: true });
+    onClose();
+  }, [persistPlaybackProgress, onClose]);
+
   const handleNavigateEpisode = useCallback(
     (offset: number) => {
       if (media.type !== 'series') return;
+      persistPlaybackProgress({ flush: true });
       const currentSeasonData = allSeasons.find((s) => s.seasonNumber === currentSeason);
       const epsCount = currentSeasonData?.episodes.length || 10;
 
@@ -532,7 +663,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       setDrawerSeason(targetSeason);
       onSelectEpisode?.(targetSeason, targetEp);
     },
-    [media.type, allSeasons, currentSeason, currentEpisode, onSelectEpisode]
+    [media.type, allSeasons, currentSeason, currentEpisode, onSelectEpisode, persistPlaybackProgress]
   );
 
   const hasNextEpisode =
@@ -607,8 +738,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           const eNum = matchedEntry.last_episode_watched
             ? parseInt(matchedEntry.last_episode_watched, 10) || currentEpisode
             : currentEpisode;
-          if (watched > 5) saveResumeSeconds(media.id, watched, sNum, eNum);
-          updateWatchProgress(media.id, pct, sNum, eNum);
+          embedLastPosRef.current = { cur: watched, dur, season: sNum, episode: eNum };
+          if (watched > 5) saveResumeSeconds(media, watched, sNum, eNum);
+          void updateWatchProgress(media, pct, {
+            media,
+            currentTimeSeconds: watched,
+            durationSeconds: dur,
+            season: sNum,
+            episode: eNum,
+            flush: false,
+          });
         }
         return;
       }
@@ -643,6 +782,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const effSeason = typeof evSeason === 'number' && evSeason > 0 ? evSeason : currentSeason;
       const effEpisode = typeof evEpisode === 'number' && evEpisode > 0 ? evEpisode : currentEpisode;
 
+      if (curSec > 0 || totalSec > 0) {
+        embedLastPosRef.current = {
+          cur: curSec,
+          dur: totalSec,
+          season: effSeason,
+          episode: effEpisode,
+        };
+      }
+
       if (playerEvent === 'play') {
         setIsPlaying(true);
         setIframeLoaded(true);
@@ -651,35 +799,44 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           setIsPlaying(false);
         }
         if (curSec > 5) {
-          saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
-          if (totalSec > 0) {
-            updateWatchProgress(
-              media.id,
-              Math.min(99, Math.round((curSec / totalSec) * 100)),
-              effSeason,
-              effEpisode
-            );
-          }
+          saveResumeSeconds(media, curSec, effSeason, effEpisode);
+          const pct = totalSec > 0 ? Math.min(97, Math.round((curSec / totalSec) * 100)) : 5;
+          void updateWatchProgress(media, pct, {
+            media,
+            currentTimeSeconds: curSec,
+            durationSeconds: totalSec > 0 ? totalSec : undefined,
+            season: effSeason,
+            episode: effEpisode,
+            flush: playerEvent === 'pause',
+          });
         }
       } else if (playerEvent === 'timeupdate') {
         setIsPlaying(true);
         setIframeLoaded(true);
         if (curSec > 5 && Math.abs(curSec - lastSavedProgressSecRef.current) >= 5) {
           lastSavedProgressSecRef.current = curSec;
-          saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
-          if (totalSec > 0) {
-            updateWatchProgress(
-              media.id,
-              Math.min(99, Math.round((curSec / totalSec) * 100)),
-              effSeason,
-              effEpisode
-            );
-          }
+          saveResumeSeconds(media, curSec, effSeason, effEpisode);
+          const pct = totalSec > 0 ? Math.min(97, Math.round((curSec / totalSec) * 100)) : 5;
+          void updateWatchProgress(media, pct, {
+            media,
+            currentTimeSeconds: curSec,
+            durationSeconds: totalSec > 0 ? totalSec : undefined,
+            season: effSeason,
+            episode: effEpisode,
+            flush: false,
+          });
         }
       } else if (playerEvent === 'ended') {
         setIsPlaying(false);
-        saveResumeSeconds(media.id, 0, effSeason, effEpisode);
-        updateWatchProgress(media.id, 100, effSeason, effEpisode);
+        saveResumeSeconds(media, 0, effSeason, effEpisode);
+        void updateWatchProgress(media, 100, {
+          media,
+          currentTimeSeconds: 0,
+          durationSeconds: totalSec > 0 ? totalSec : undefined,
+          season: effSeason,
+          episode: effEpisode,
+          flush: true,
+        });
         if (media.type === 'series' && hasNextEpisode) {
           handleNavigateEpisode(1);
         }
@@ -689,8 +846,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     window.addEventListener('message', handlePlayerMessage);
     return () => window.removeEventListener('message', handlePlayerMessage);
   }, [
-    media.id,
-    media.type,
+    media,
     resolvedMedia.tmdbId,
     currentSeason,
     currentEpisode,
@@ -726,7 +882,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           setShowEpisodeDrawer(false);
           return;
         }
-        if (!document.fullscreenElement) onClose();
+        if (!document.fullscreenElement) handleCloseWithFlush();
         return;
       }
 
@@ -738,7 +894,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showServerMenu, showEpisodeDrawer, onClose, toggleFullscreen]);
+  }, [showServerMenu, showEpisodeDrawer, handleCloseWithFlush, toggleFullscreen]);
 
   const handleMouseMove = useCallback(() => {
     setShowControls(true);
@@ -771,7 +927,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Effective native playback URL (direct CDN first, seamless /api/stream-proxy fallback on CORS/network failure)
   const rawNativeSource =
     playerMode === 'offline'
-      ? downloadedItem?.videoUrl || ''
+      ? offlinePlaybackUrl || downloadedItem?.videoUrl || ''
       : directStreamUrl.trim() || media.videoPreviewUrl || '';
 
   const effectiveNativeSource =
@@ -806,6 +962,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const nextCand = directCandidates[nextIdx];
       const currentProgress = videoRef.current?.currentTime || 0;
       if (currentProgress > 5) {
+        initialSeekRef.current = Math.floor(currentProgress);
         setStartAtSeconds(Math.floor(currentProgress));
         resumeAppliedRef.current = false;
       }
@@ -843,6 +1000,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (playerMode !== 'native' && playerMode !== 'offline') return;
     const video = videoRef.current;
     if (!video) return;
+
+    if (playerMode === 'offline' && downloadedItem?.hasLocalBlob && !offlinePlaybackUrl) {
+      setIsLoading(true);
+      return;
+    }
 
     if (!isDirectStreamUrl(rawNativeSource)) {
       setPlayerMode('stream');
@@ -885,7 +1047,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         (MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L90.90"') ||
           MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L90.90"'));
 
-      const initialSeek = startAtSeconds > 5 ? startAtSeconds : -1;
+      const initialSeek = initialSeekRef.current > 5 ? initialSeekRef.current : -1;
       let mediaRecoveryCount = 0;
       let steppedDownNetworkError = false;
       let lowestHdLevelIndex = -1;
@@ -920,9 +1082,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_ev, data) => {
-        if (initialSeek > 5) {
-          resumeAppliedRef.current = true;
-        }
         const avcIndices: number[] = [];
         const rawLevels = data.levels.map((lvl, index) => {
           const codecStr = `${lvl.videoCodec || ''} ${lvl.codecSet || ''}`.toLowerCase();
@@ -945,7 +1104,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             : rawLevels;
 
         const hdLevels = playableLevels.filter((item) => item.effectiveHeight >= 720);
-        const displayLevels = hdLevels.length > 0 ? hdLevels : playableLevels;
 
         if (hdLevels.length > 0) {
           const sortedHdAsc = [...hdLevels].sort(
@@ -1022,20 +1180,40 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       video.removeAttribute('src');
       video.load();
     };
-  }, [playerMode, rawNativeSource, effectiveNativeSource, startAtSeconds, handleNativeSourceError]);
+  }, [playerMode, rawNativeSource, effectiveNativeSource, handleNativeSourceError, downloadedItem?.hasLocalBlob, offlinePlaybackUrl]);
+
+  const applyInitialResumeSeek = useCallback((video: HTMLVideoElement | null) => {
+    if (!video) return;
+    const targetSeek = initialSeekRef.current;
+    if (resumeAppliedRef.current || targetSeek <= 5) {
+      resumeAppliedRef.current = true;
+      return;
+    }
+    const dur = video.duration;
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    if (targetSeek >= dur - 10) {
+      resumeAppliedRef.current = true;
+      return;
+    }
+    if (Math.abs(video.currentTime - targetSeek) > 3) {
+      try {
+        video.currentTime = targetSeek;
+      } catch {}
+    }
+    if (Math.abs(video.currentTime - targetSeek) <= 3) {
+      resumeAppliedRef.current = true;
+      setResumedBannerSec(targetSeek);
+    }
+  }, []);
 
   const handleTimeUpdate = () => {
     const video = videoRef.current;
     if (!video) return;
     const cur = video.currentTime;
-    const dur = video.duration || 1;
     setIsLoading(false);
 
     if (cur > 5 && Math.abs(cur - lastSavedProgressSecRef.current) >= 5) {
-      lastSavedProgressSecRef.current = cur;
-      const progressPct = Math.min(99, Math.round((cur / dur) * 100));
-      saveResumeSeconds(media.id, cur, currentSeason, currentEpisode);
-      updateWatchProgress(media.id, progressPct, currentSeason, currentEpisode);
+      persistPlaybackProgress({ flush: false });
     }
   };
 
@@ -1177,12 +1355,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             crossOrigin={proxiedSubtitleUrl ? 'anonymous' : undefined}
             onTimeUpdate={handleTimeUpdate}
             onCanPlay={() => {
+              applyInitialResumeSeek(videoRef.current);
               setIsLoading(false);
               setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
             }}
             onWaiting={() => setIsLoading(true)}
             onPlay={() => setIsPlaying(true)}
-            onPause={() => setIsPlaying(false)}
+            onPause={() => {
+              setIsPlaying(false);
+              persistPlaybackProgress({ flush: true });
+            }}
+            onSeeked={() => {
+              persistPlaybackProgress({ flush: false });
+            }}
             onPlaying={() => {
               setIsLoading(false);
               setIsPlaying(true);
@@ -1193,21 +1378,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
             }}
             onLoadedMetadata={() => {
-              const video = videoRef.current;
-              if (video) {
-                const dur = video.duration || 0;
-                if (!resumeAppliedRef.current && startAtSeconds > 5 && (!dur || startAtSeconds < dur - 10)) {
-                  video.currentTime = startAtSeconds;
-                }
-                resumeAppliedRef.current = true;
-              }
+              applyInitialResumeSeek(videoRef.current);
               setIsLoading(false);
             }}
             onError={handleNativeSourceError}
             onEnded={() => {
               setIsPlaying(false);
-              saveResumeSeconds(media.id, 0, currentSeason, currentEpisode);
-              updateWatchProgress(media.id, 100, currentSeason, currentEpisode);
+              persistPlaybackProgress({ ended: true, flush: true });
               if (media.type === 'series' && hasNextEpisode) {
                 handleNavigateEpisode(1);
               }
@@ -1226,6 +1403,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
       )}
 
+      {/* Subtle transient resume confirmation pill */}
+      {resumedBannerSec && resumedBannerSec > 5 && (
+        <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-full bg-black/80 border border-white/15 backdrop-blur-md text-xs font-semibold text-white/90 shadow-lg">
+          Resumed from {formatResumeTime(resumedBannerSec)}
+        </div>
+      )}
+
       {/* TOP PLAYER HEADER (Back arrow, Title + Season/Episode or Year, Episodes, Server switcher, Fullscreen) */}
       <div
         className={`absolute top-0 left-0 right-0 px-4 sm:px-6 pt-4 pb-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-start justify-between z-40 pointer-events-none transition-opacity duration-200 ${
@@ -1235,7 +1419,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         <div className="pointer-events-auto flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseWithFlush}
             className="p-2 rounded-lg text-white/90 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
             aria-label="Back"
           >
@@ -1476,6 +1660,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   <button
                     key={ep.episodeNumber}
                     onClick={() => {
+                      persistPlaybackProgress({ flush: true });
                       setCurrentSeason(drawerSeason);
                       setCurrentEpisode(ep.episodeNumber);
                       onSelectEpisode?.(drawerSeason, ep.episodeNumber);

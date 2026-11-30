@@ -454,11 +454,57 @@ export function saveVidLinkMediaData(
   return merged;
 }
 
+export function getMediaCanonicalKeys(
+  media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>
+): string[] {
+  const keys: string[] = [];
+  const addKey = (val?: string | number | null) => {
+    if (val === undefined || val === null) return;
+    const str = String(val).trim();
+    if (str && !keys.includes(str)) {
+      keys.push(str);
+    }
+  };
+
+  addKey(media.id);
+
+  let derivedTmdbId = media.tmdbId && media.tmdbId > 0 ? media.tmdbId : 0;
+  if (!derivedTmdbId && media.id) {
+    const match = media.id.match(/^tmdb-(?:movie|tv)-(\d+)$/i);
+    if (match && match[1]) {
+      derivedTmdbId = parseInt(match[1], 10) || 0;
+    }
+  }
+
+  if (derivedTmdbId > 0) {
+    addKey(`tmdb-${media.type === 'series' ? 'tv' : 'movie'}-${derivedTmdbId}`);
+    addKey(String(derivedTmdbId));
+  }
+
+  if (media.imdbId && media.imdbId.trim()) {
+    addKey(media.imdbId.trim());
+  }
+
+  return keys;
+}
+
+export function formatResumeTime(seconds: number): string {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 export function getVidLinkResumeSeconds(media: MediaItem, season = 1, episode = 1): number {
   const map = getVidLinkProgressMap();
-  const keysToTry = [media.tmdbId ? String(media.tmdbId) : '', resolveTargetIdentifier(media)].filter(
-    Boolean
-  );
+  const keysToTry = [
+    ...getMediaCanonicalKeys(media),
+    resolveTargetIdentifier(media),
+  ].filter(Boolean);
   for (const key of keysToTry) {
     const entry = map[key];
     if (!entry) continue;
@@ -482,33 +528,60 @@ export function isLikelyAnime(media: MediaItem): boolean {
   return false;
 }
 
-export function getSavedResumeSeconds(mediaId: string, season = 1, episode = 1): number {
+export function getSavedResumeSeconds(
+  mediaOrId: MediaItem | string,
+  season = 1,
+  episode = 1
+): number {
   if (typeof window === 'undefined') return 0;
   try {
-    const key = `${STORAGE_KEY_RESUME_PREFIX}${mediaId}_s${season}e${episode}`;
-    const raw = localStorage.getItem(key);
-    const secs = raw ? Math.floor(Number(raw)) : 0;
-    return Number.isFinite(secs) && secs > 5 ? secs : 0;
+    const keysToCheck =
+      typeof mediaOrId === 'string'
+        ? [mediaOrId]
+        : getMediaCanonicalKeys(mediaOrId);
+    const sNum = Math.max(1, season);
+    const eNum = Math.max(1, episode);
+
+    let best = 0;
+    for (const idKey of keysToCheck) {
+      const storageKey = `${STORAGE_KEY_RESUME_PREFIX}${idKey}_s${sNum}e${eNum}`;
+      const raw = localStorage.getItem(storageKey);
+      const secs = raw ? Math.floor(Number(raw)) : 0;
+      if (Number.isFinite(secs) && secs > best) {
+        best = secs;
+      }
+    }
+    return best > 5 ? best : 0;
   } catch {
     return 0;
   }
 }
 
 export function saveResumeSeconds(
-  mediaId: string,
+  mediaOrId: MediaItem | string,
   seconds: number,
   season = 1,
   episode = 1
 ): void {
   if (typeof window === 'undefined') return;
   try {
-    const key = `${STORAGE_KEY_RESUME_PREFIX}${mediaId}_s${season}e${episode}`;
+    const keysToWrite =
+      typeof mediaOrId === 'string'
+        ? [mediaOrId]
+        : getMediaCanonicalKeys(mediaOrId);
+    const sNum = Math.max(1, season);
+    const eNum = Math.max(1, episode);
     const cleanSecs = Math.max(0, Math.floor(seconds));
-    if (cleanSecs > 0) {
-      localStorage.setItem(key, String(cleanSecs));
-    } else {
-      localStorage.removeItem(key);
+
+    for (const idKey of keysToWrite) {
+      const storageKey = `${STORAGE_KEY_RESUME_PREFIX}${idKey}_s${sNum}e${eNum}`;
+      if (cleanSecs > 5) {
+        localStorage.setItem(storageKey, String(cleanSecs));
+      } else {
+        localStorage.removeItem(storageKey);
+      }
     }
+    window.dispatchEvent(new CustomEvent('mullahmax:resume-progress'));
   } catch {}
 }
 

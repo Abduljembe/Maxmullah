@@ -42,7 +42,7 @@ export const SeriesEpisodePickerModal: React.FC<SeriesEpisodePickerModalProps> =
   const [customEpisode, setCustomEpisode] = useState(String(initialEpisode));
 
   const { isMediaDownloaded } = useOffline();
-  const { currentProfile } = useProfile();
+  const { getWatchProgressForMedia } = useProfile();
 
   if (!isOpen) return null;
 
@@ -53,8 +53,8 @@ export const SeriesEpisodePickerModal: React.FC<SeriesEpisodePickerModalProps> =
       episodes: [],
     };
 
-  // Find if user has watch history for this series
-  const userHistory = currentProfile.watchHistory.find((h) => h.mediaId === media.id);
+  // Find if user has watch history for this series using canonical keys
+  const userHistory = getWatchProgressForMedia(media);
   const resumeSeason = userHistory?.season || 1;
   const resumeEpisode = userHistory?.episode || 1;
   const resumeProgress = userHistory?.progressPercentage || 0;

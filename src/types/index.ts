@@ -91,6 +91,23 @@ export interface MediaItem {
   malId?: number;
 }
 
+export interface WatchHistoryEntry {
+  mediaId: string;
+  watchedAt: number;
+  progressPercentage: number;
+  currentTimeSeconds?: number;
+  durationSeconds?: number;
+  season?: number;
+  episode?: number;
+  tmdbId?: number;
+  imdbId?: string;
+  title?: string;
+  type?: MediaType;
+  posterUrl?: string;
+  backdropUrl?: string;
+  year?: number;
+}
+
 export interface UserProfile {
   id: string;
   name: string;
@@ -102,13 +119,7 @@ export interface UserProfile {
   watchlist: string[]; // media item ids
   liked: string[];
   disliked: string[];
-  watchHistory: {
-    mediaId: string;
-    watchedAt: number;
-    progressPercentage: number;
-    season?: number;
-    episode?: number;
-  }[];
+  watchHistory: WatchHistoryEntry[];
 }
 
 export type DownloadQuality = '720p' | '1080p' | '4k';
@@ -128,12 +139,17 @@ export interface DownloadedItem {
   backdropUrl: string;
   quality: DownloadQuality;
   sizeMb: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
   downloadedAt: number;
   status: 'downloading' | 'paused' | 'completed' | 'error';
   progress: number; // 0 - 100
   audioTrack: string;
   subtitleTrack: string;
   videoUrl: string;
+  referer?: string;
+  errorMessage?: string;
+  hasLocalBlob?: boolean;
   expiresInDays?: number;
 }
 

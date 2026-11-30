@@ -13,14 +13,17 @@ import {
   Link2,
   AlertCircle,
   ExternalLink,
+  CheckCircle2,
 } from 'lucide-react';
 import { DownloadQuality, MediaItem } from '../../types';
 import { useOffline } from '../../context/OfflineContext';
 import { ensureMediaSeasons } from '../../utils/seriesUtils';
-import { downloadVideoFile, isDirectStreamUrl } from '../../utils/fileDownloader';
+import { isDirectStreamUrl } from '../../utils/fileDownloader';
 import { fetchServerQualities, ServerQualityRendition } from '../../services/mediaQualityService';
-import { getMovieDownloadMirrors } from '../../services/videoProviderService';
-import { safeOpenTab } from '../../utils/adBlocker';
+import {
+  fetchLiveServerSources,
+  getMovieDownloadMirrors,
+} from '../../services/videoProviderService';
 
 interface DownloadModalProps {
   media: MediaItem;
@@ -30,8 +33,10 @@ interface DownloadModalProps {
   onDownloadStarted?: () => void;
 }
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[^a-zA-Z0-9.-]/g, '_');
+function formatStorageSize(mb: number): string {
+  if (!Number.isFinite(mb) || mb <= 0) return '0 MB';
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${mb.toFixed(1)} MB`;
 }
 
 export const DownloadModal: React.FC<DownloadModalProps> = ({
@@ -62,10 +67,12 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
   );
   const [selectedSubtitle, setSelectedSubtitle] = useState('English [CC]');
 
-  // Optional direct .mp4/.m3u8 URL & device download toggle
+  // Resolved direct .mp4/.m3u8 URL & device export toggle
   const [directStreamUrl, setDirectStreamUrl] = useState<string>(() =>
     isDirectStreamUrl(media.videoPreviewUrl) ? media.videoPreviewUrl : ''
   );
+  const [directStreamReferer, setDirectStreamReferer] = useState<string>('');
+  const [hasEditedUrl, setHasEditedUrl] = useState<boolean>(false);
   const [saveDirectToDevice, setSaveDirectToDevice] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -78,21 +85,18 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
     activeSeason?.episodes.find((e) => e.episodeNumber === selectedEpisodeNum) ||
     activeSeason?.episodes[0];
 
-  // Update prefilled direct stream URL if episode has a real stream URL
-  useEffect(() => {
-    const epUrl = activeEpisode?.videoUrl;
-    if (isSeries && isDirectStreamUrl(epUrl)) {
-      setDirectStreamUrl(epUrl!);
-    } else if (!isSeries && isDirectStreamUrl(media.videoPreviewUrl)) {
-      setDirectStreamUrl(media.videoPreviewUrl);
-    }
-  }, [isSeries, activeEpisode, media.videoPreviewUrl]);
-
-  // Dynamic server quality detection on title or season/episode change
+  // Dynamic server quality & live direct stream detection
   useEffect(() => {
     let cancelled = false;
     setIsLoadingQualities(true);
-    fetchServerQualities(media, selectedSeasonNum, selectedEpisodeNum).then((qualities) => {
+    setDownloadError(null);
+
+    Promise.all([
+      fetchServerQualities(media, selectedSeasonNum, selectedEpisodeNum),
+      fetchLiveServerSources(media, selectedSeasonNum, selectedEpisodeNum, { fast: false }).catch(
+        () => null
+      ),
+    ]).then(([qualities, live]) => {
       if (cancelled) return;
       setServerQualities(qualities);
       const defaultQuality =
@@ -102,12 +106,28 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
       if (defaultQuality) {
         setSelectedQualityId(defaultQuality.id);
       }
+
+      if (!hasEditedUrl) {
+        const epUrl = activeEpisode?.videoUrl;
+        const resolvedLive =
+          live?.directStreamUrl && isDirectStreamUrl(live.directStreamUrl)
+            ? live.directStreamUrl
+            : isSeries && isDirectStreamUrl(epUrl)
+            ? epUrl!
+            : !isSeries && isDirectStreamUrl(media.videoPreviewUrl)
+            ? media.videoPreviewUrl
+            : '';
+        setDirectStreamUrl(resolvedLive);
+        setDirectStreamReferer(live?.directStreamReferer || '');
+      }
+
       setIsLoadingQualities(false);
     });
+
     return () => {
       cancelled = true;
     };
-  }, [media, selectedSeasonNum, selectedEpisodeNum]);
+  }, [media, selectedSeasonNum, selectedEpisodeNum, isSeries, activeEpisode?.videoUrl, hasEditedUrl]);
 
   const activeRendition =
     serverQualities.find((q) => q.id === selectedQualityId) || serverQualities[0];
@@ -134,65 +154,45 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         ? '720p'
         : '1080p';
 
-    const targetFilename = isSeries
-      ? sanitizeFilename(
-          `${media.title}.S${String(selectedSeasonNum).padStart(2, '0')}E${String(
-            selectedEpisodeNum
-          ).padStart(2, '0')}.${selectedQualityId}.mp4`
-        )
-      : sanitizeFilename(`${media.title}.${media.year}.${selectedQualityId}.mp4`);
-
-    // 1. If saving direct file to device AND a valid direct stream URL is present, validate and download THAT exact stream
-    if (saveDirectToDevice && hasRealDirectUrl) {
-      const result = await downloadVideoFile(resolvedDirectUrl, targetFilename);
-      if (!result.ok) {
-        setIsExporting(false);
-        setDownloadError(result.error || 'Unable to download from the provided stream URL.');
-        return;
-      }
-    }
-
-    // 2. Save exact title/episode metadata (with real tmdbId/imdbId & any direct URL) to My Downloads
-    if (isSeries) {
-      if (downloadScope === 'all' && activeSeason) {
-        startBatchDownload(
-          media,
-          activeSeason.episodes,
-          selectedSeasonNum,
-          effectiveQuality,
-          selectedAudio,
-          selectedSubtitle
-        );
-      } else {
-        startDownload(
-          media,
-          effectiveQuality,
-          selectedSeasonNum,
-          selectedEpisodeNum,
-          selectedAudio,
-          selectedSubtitle,
-          hasRealDirectUrl ? resolvedDirectUrl : undefined
-        );
-      }
-    } else {
-      startDownload(
+    if (isSeries && downloadScope === 'all' && activeSeason) {
+      await startBatchDownload(
         media,
+        activeSeason.episodes,
+        selectedSeasonNum,
         effectiveQuality,
-        undefined,
-        undefined,
         selectedAudio,
-        selectedSubtitle,
-        hasRealDirectUrl ? resolvedDirectUrl : undefined
+        selectedSubtitle
       );
+      setIsExporting(false);
+      onDownloadStarted?.();
+      onClose();
+      return;
     }
 
-    // 3. If user wants to save the MP4 file and no raw .mp4/.m3u8 URL was pasted,
-    // open this exact movie/episode's dedicated download server (NEVER a dummy sample clip).
-    if (saveDirectToDevice && !hasRealDirectUrl && downloadMirrors[0]) {
-      safeOpenTab(downloadMirrors[0].url);
-    }
+    const result = await startDownload(
+      media,
+      effectiveQuality,
+      isSeries ? selectedSeasonNum : undefined,
+      isSeries ? selectedEpisodeNum : undefined,
+      selectedAudio,
+      selectedSubtitle,
+      hasRealDirectUrl ? resolvedDirectUrl : undefined,
+      {
+        referer: directStreamReferer || undefined,
+        saveToDevice: saveDirectToDevice,
+      }
+    );
 
     setIsExporting(false);
+
+    if (!result.ok) {
+      setDownloadError(
+        result.error ||
+          'No direct downloadable .mp4 or .m3u8 stream was found. Try pasting a direct stream URL or use an external mirror below.'
+      );
+      return;
+    }
+
     onDownloadStarted?.();
     onClose();
   };
@@ -202,6 +202,10 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
       ? `Download All ${activeSeason?.episodes.length || 0} Episodes of Season ${selectedSeasonNum}`
       : `Download Season ${selectedSeasonNum}, Episode ${selectedEpisodeNum}`
     : `Download "${media.title}"`;
+
+  const totalQuotaMb = Math.max(storageStats.totalDeviceMb, 1);
+  const systemPct = Math.min(100, (storageStats.usedBySystemMb / totalQuotaMb) * 100);
+  const appPct = Math.min(100 - systemPct, (storageStats.usedByMullahMaxMb / totalQuotaMb) * 100);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-4 overflow-y-auto">
@@ -260,6 +264,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                     onClick={() => {
                       setSelectedSeasonNum(s.seasonNumber);
                       setSelectedEpisodeNum(1);
+                      setHasEditedUrl(false);
                     }}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
                       selectedSeasonNum === s.seasonNumber
@@ -312,7 +317,10 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                       return (
                         <button
                           key={ep.episodeNumber}
-                          onClick={() => setSelectedEpisodeNum(ep.episodeNumber)}
+                          onClick={() => {
+                            setSelectedEpisodeNum(ep.episodeNumber);
+                            setHasEditedUrl(false);
+                          }}
                           className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition-all cursor-pointer flex items-center justify-between gap-2 ${
                             isSelected
                               ? 'bg-rose-600/20 border-rose-500 text-white font-bold'
@@ -332,7 +340,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                           <div className="flex items-center gap-2 shrink-0 text-slate-400 font-mono text-[11px]">
                             <span>{ep.duration}</span>
                             <span>·</span>
-                            <span>{ep.downloadSizeMb || 950} MB</span>
+                            <span>~{ep.downloadSizeMb || 950} MB</span>
                           </div>
                         </button>
                       );
@@ -348,12 +356,12 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
             <div className="flex items-center justify-between">
               <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5 font-mono">
                 <Server className="w-3.5 h-3.5 text-rose-500" />
-                <span>Available Qualities ({serverQualities.length})</span>
+                <span>Target Quality ({serverQualities.length})</span>
               </label>
               {isLoadingQualities && (
                 <span className="flex items-center gap-1.5 text-[11px] text-amber-400 font-mono">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  <span>Loading options...</span>
+                  <span>Checking streams...</span>
                 </span>
               )}
             </div>
@@ -362,7 +370,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
               <div className="p-6 rounded-2xl bg-white/5 border border-white/10 flex flex-col items-center justify-center text-center space-y-2">
                 <Loader2 className="w-6 h-6 text-rose-500 animate-spin" />
                 <p className="text-xs text-slate-300 font-medium">
-                  Checking available download resolutions for {media.title}...
+                  Checking downloadable streams &amp; resolutions for {media.title}...
                 </p>
               </div>
             ) : (
@@ -394,7 +402,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                       </div>
                       <div>
                         <span className="text-sm font-mono font-black text-white">
-                          {(itemSizeMb / 1024).toFixed(1)} GB
+                          ~{formatStorageSize(itemSizeMb)}
                         </span>
                         <p className="text-[10px] text-slate-400 truncate mt-0.5">{opt.codec}</p>
                       </div>
@@ -451,12 +459,10 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                 </div>
                 <div>
                   <span className="text-xs font-bold text-white block">
-                    Save Movie File to Device (.mp4)
+                    Also Export .mp4 to Device Downloads Folder
                   </span>
                   <p className="text-[11px] text-slate-300">
-                    {hasRealDirectUrl
-                      ? `Downloads "${media.title}" directly to your device Downloads folder.`
-                      : `Opens "${media.title}" download server or downloads your direct stream URL below.`}
+                    Saves offline in browser vault and writes the .mp4 file to your device once finished.
                   </p>
                 </div>
               </div>
@@ -465,74 +471,84 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                 id="saveDirect"
                 checked={saveDirectToDevice}
                 onChange={(e) => setSaveDirectToDevice(e.target.checked)}
-                className="w-5 h-5 rounded accent-rose-600 cursor-pointer"
+                className="w-5 h-5 rounded accent-rose-600 cursor-pointer shrink-0"
               />
             </div>
 
-            {saveDirectToDevice && (
-              <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="pt-2 border-t border-white/10 space-y-2">
+              <div className="flex items-center justify-between gap-2">
                 <label className="text-[11px] text-slate-300 flex items-center gap-1.5 font-medium">
                   <Link2 className="w-3.5 h-3.5 text-rose-400" />
-                  <span>Direct Stream Link (.mp4 / .m3u8) — Optional</span>
+                  <span>Direct Stream Source (.mp4 / .m3u8)</span>
                 </label>
-                <input
-                  type="url"
-                  value={directStreamUrl}
-                  onChange={(e) => {
-                    setDirectStreamUrl(e.target.value);
-                    setDownloadError(null);
-                  }}
-                  placeholder="https://... (.mp4 or .m3u8)"
-                  className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
-                />
-                {!hasRealDirectUrl && downloadMirrors.length > 1 && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {downloadMirrors.map((mirror) => (
-                      <button
-                        key={mirror.id}
-                        type="button"
-                        onClick={() => safeOpenTab(mirror.url)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] text-slate-200 font-medium transition-colors cursor-pointer"
-                      >
-                        <ExternalLink className="w-3 h-3 text-rose-400" />
-                        <span>{mirror.label}</span>
-                      </button>
-                    ))}
-                  </div>
+                {!isLoadingQualities && (
+                  hasRealDirectUrl ? (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Live stream ready
+                    </span>
+                  ) : (
+                    <span className="text-[10px] text-amber-400 font-medium">
+                      Auto-probe or paste URL
+                    </span>
+                  )
                 )}
               </div>
-            )}
+              <input
+                type="url"
+                value={directStreamUrl}
+                onChange={(e) => {
+                  setHasEditedUrl(true);
+                  setDirectStreamUrl(e.target.value);
+                  setDownloadError(null);
+                }}
+                placeholder="https://... (.mp4 or .m3u8)"
+                className="w-full bg-black/50 border border-white/15 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+              />
+              {!hasRealDirectUrl && downloadMirrors.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {downloadMirrors.map((mirror) => (
+                    <a
+                      key={mirror.id}
+                      href={mirror.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] text-slate-200 font-medium transition-colors"
+                    >
+                      <ExternalLink className="w-3 h-3 text-rose-400" />
+                      <span>{mirror.label}</span>
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Device Storage Status Bar */}
+          {/* Browser Offline Storage Status Bar */}
           <div className="bg-white/5 rounded-2xl p-3 border border-white/5 text-xs">
             <div className="flex items-center justify-between mb-1.5">
               <span className="flex items-center gap-1.5 text-slate-400">
                 <HardDrive className="w-3.5 h-3.5 text-rose-400" />
-                Device Storage
+                Browser Offline Quota
               </span>
               <span className="text-slate-300 font-mono">
-                {(storageStats.freeSpaceMb / 1024).toFixed(1)} GB Available
+                {formatStorageSize(storageStats.freeSpaceMb)} Available
               </span>
             </div>
             <div className="w-full h-2 bg-white/10 rounded-full overflow-hidden flex">
               <div
                 className="bg-slate-500 h-full"
-                style={{
-                  width: `${(storageStats.usedBySystemMb / storageStats.totalDeviceMb) * 100}%`,
-                }}
+                style={{ width: `${systemPct}%` }}
               />
               <div
                 className="bg-rose-600 h-full"
-                style={{
-                  width: `${(storageStats.usedByMullahMaxMb / storageStats.totalDeviceMb) * 100}%`,
-                }}
+                style={{ width: `${appPct}%` }}
               />
             </div>
             <div className="flex items-center justify-between text-[11px] text-slate-400 mt-1.5">
-              <span>MullahMax Library: {(storageStats.usedByMullahMaxMb / 1024).toFixed(1)} GB</span>
+              <span>MullahMax Vault: {formatStorageSize(storageStats.usedByMullahMaxMb)}</span>
               <span className="text-rose-400 font-semibold font-mono">
-                +{(totalDownloadMb / 1024).toFixed(1)} GB
+                Est. ~{formatStorageSize(totalDownloadMb)}
               </span>
             </div>
           </div>
@@ -548,14 +564,18 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           </button>
           <button
             onClick={handleConfirmDownload}
-            disabled={isExporting}
+            disabled={isExporting || isLoadingQualities}
             className="flex items-center gap-2 px-6 py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold transition-all shadow-xl shadow-rose-600/30 cursor-pointer disabled:opacity-50"
           >
-            <Download className="w-4 h-4" />
+            {isExporting ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
             <span>
               {isExporting
-                ? 'Preparing Download...'
-                : `Download Now (${(totalDownloadMb / 1024).toFixed(1)} GB)`}
+                ? 'Connecting to stream...'
+                : `Start Real Download`}
             </span>
           </button>
         </div>
