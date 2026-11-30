@@ -89,12 +89,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onSelectEpisode,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   const resumeAppliedRef = useRef<boolean>(false);
   const controlsTimeoutRef = useRef<number | null>(null);
   const lastSavedProgressSecRef = useRef<number>(0);
+  const lastEmbedMessageTimeRef = useRef<number>(0);
   const resolvedIdentityRef = useRef<string>('');
   const latestMediaRef = useRef<MediaItem>(media);
   latestMediaRef.current = media;
@@ -235,8 +237,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     initialCachedSources
   );
 
-  // Native HTML5 / HLS media controls state
+  // Native HTML5 / HLS & Stream media controls state
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isStreamPaused, setIsStreamPaused] = useState(false);
+  const [iframeSuspended, setIframeSuspended] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -402,14 +406,40 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Never keep the stream embed hidden behind the loading curtain if a subresource tracker stalls onload
   useEffect(() => {
     setRevealTimedOut(false);
-    if (isResolvingServer || playerMode !== 'stream' || iframeLoaded) return;
+    if (isResolvingServer || playerMode !== 'stream' || iframeLoaded || isStreamPaused) return;
 
     const revealTimer = window.setTimeout(() => {
       setRevealTimedOut(true);
+      setIsPlaying(true);
     }, 2000);
 
     return () => window.clearTimeout(revealTimer);
-  }, [isResolvingServer, playerMode, iframeLoaded, activeServer, currentSeason, currentEpisode, iframeKey]);
+  }, [isResolvingServer, playerMode, iframeLoaded, isStreamPaused, activeServer, currentSeason, currentEpisode, iframeKey]);
+
+  // Reset stream pause state ONLY when changing title, episode, mode, or server
+  useEffect(() => {
+    setIsStreamPaused(false);
+    setIframeSuspended(false);
+    if (playerMode === 'stream') {
+      setDuration(media.durationMinutes ? media.durationMinutes * 60 : 0);
+      setCurrentTime(startAtSeconds > 0 ? startAtSeconds : 0);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [media.id, media.durationMinutes, currentSeason, currentEpisode, activeServer, playerMode]);
+
+  // Keep elapsed playback timer moving in stream mode even when external embeds do not emit timeupdate events
+  useEffect(() => {
+    if (playerMode !== 'stream' || !isPlaying || isStreamPaused || isResolvingServer) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastEmbedMessageTimeRef.current < 2500) return;
+      setCurrentTime((prev) => {
+        const next = prev + 1;
+        if (duration > 0 && next > duration) return duration;
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playerMode, isPlaying, isStreamPaused, isResolvingServer, duration]);
 
   const advanceAutoServer = useCallback(
     (failedId: AnyServerId) => {
@@ -439,6 +469,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       isResolvingServer ||
       playerMode !== 'stream' ||
       iframeLoaded ||
+      isStreamPaused ||
       serverProbeStatus === 'exhausted'
     ) {
       return;
@@ -454,6 +485,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     isResolvingServer,
     playerMode,
     iframeLoaded,
+    isStreamPaused,
     serverProbeStatus,
     activeServer,
     advanceAutoServer,
@@ -626,10 +658,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const effEpisode = typeof evEpisode === 'number' && evEpisode > 0 ? evEpisode : currentEpisode;
 
       if (playerEvent === 'play') {
+        lastEmbedMessageTimeRef.current = Date.now();
         setIsPlaying(true);
+        setIsStreamPaused(false);
+        setIframeSuspended(false);
         setIframeLoaded(true);
       } else if (playerEvent === 'pause' || playerEvent === 'seeked') {
-        if (playerEvent === 'pause') setIsPlaying(false);
+        lastEmbedMessageTimeRef.current = Date.now();
+        if (playerEvent === 'pause') {
+          setIsPlaying(false);
+          setIsStreamPaused(true);
+        }
+        if (curSec > 0) setCurrentTime(curSec);
+        if (totalSec > 0) setDuration(totalSec);
         if (curSec > 5) {
           saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
           if (totalSec > 0) {
@@ -642,8 +683,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           }
         }
       } else if (playerEvent === 'timeupdate') {
+        lastEmbedMessageTimeRef.current = Date.now();
         setIsPlaying(true);
+        setIsStreamPaused(false);
         setIframeLoaded(true);
+        if (curSec > 0) setCurrentTime(curSec);
+        if (totalSec > 0) setDuration(totalSec);
         if (curSec > 5 && Math.abs(curSec - lastSavedProgressSecRef.current) >= 5) {
           lastSavedProgressSecRef.current = curSec;
           saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
@@ -682,17 +727,92 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     handleNavigateEpisode,
   ]);
 
+  const controlEmbedPlayback = useCallback((action: 'play' | 'pause'): boolean => {
+    const iframe = iframeRef.current;
+    if (!iframe) return false;
+
+    let controlledSameOrigin = false;
+    try {
+      const doc = iframe.contentDocument || iframe.contentWindow?.document;
+      if (doc) {
+        const videos = doc.querySelectorAll('video');
+        if (videos.length > 0) {
+          videos.forEach((v) => {
+            if (action === 'pause') v.pause();
+            else void v.play().catch(() => {});
+          });
+          controlledSameOrigin = true;
+        }
+      }
+    } catch {
+      // Cross-origin frame: use postMessage + suspension fallback below
+    }
+
+    try {
+      const win = iframe.contentWindow;
+      if (win) {
+        win.postMessage({ type: action }, '*');
+        win.postMessage({ action }, '*');
+        win.postMessage({ event: action }, '*');
+        win.postMessage(
+          JSON.stringify({ event: 'command', func: action === 'pause' ? 'pauseVideo' : 'playVideo' }),
+          '*'
+        );
+      }
+    } catch {}
+
+    return controlledSameOrigin;
+  }, []);
+
   const togglePlay = useCallback(() => {
+    setActiveMenu(null);
+    setShowControls(true);
+
+    if (playerMode === 'stream') {
+      if (!isStreamPaused) {
+        if (currentTime > 5) {
+          saveResumeSeconds(media.id, currentTime, currentSeason, currentEpisode);
+          setStartAtSeconds(Math.floor(currentTime));
+        }
+        const sameOriginPaused = controlEmbedPlayback('pause');
+        setIsStreamPaused(true);
+        setIsPlaying(false);
+        if (!sameOriginPaused) {
+          setIframeSuspended(true);
+        }
+      } else {
+        setIsStreamPaused(false);
+        setIsPlaying(true);
+        if (iframeSuspended) {
+          setIframeSuspended(false);
+          setIframeLoaded(false);
+          setRevealTimedOut(false);
+          setIframeKey((k) => k + 1);
+        } else {
+          controlEmbedPlayback('play');
+        }
+      }
+      return;
+    }
+
     const video = videoRef.current;
     if (!video) return;
-    setActiveMenu(null);
     if (video.paused) {
       video.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
     } else {
       video.pause();
       setIsPlaying(false);
     }
-  }, []);
+  }, [
+    playerMode,
+    isStreamPaused,
+    iframeSuspended,
+    currentTime,
+    media.id,
+    currentSeason,
+    currentEpisode,
+    controlEmbedPlayback,
+  ]);
 
   const skipTime = useCallback((seconds: number) => {
     const video = videoRef.current;
@@ -802,9 +922,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
       if (e.key === ' ' || e.key === 'Backspace' || e.key === 'k' || e.key === 'K') {
         e.preventDefault();
-        if (playerMode === 'native' || playerMode === 'offline') {
-          togglePlay();
-        }
+        togglePlay();
       } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         toggleFullscreen();
@@ -846,17 +964,33 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     toggleCaptions,
   ]);
 
-  const handleMouseMove = () => {
+  const handleMouseMove = useCallback(() => {
     setShowControls(true);
     if (controlsTimeoutRef.current) {
       window.clearTimeout(controlsTimeoutRef.current);
     }
     controlsTimeoutRef.current = window.setTimeout(() => {
-      if ((isPlaying || playerMode === 'stream') && !activeMenu && !showEpisodeDrawer) {
+      if ((isPlaying || playerMode === 'stream') && !activeMenu && !showEpisodeDrawer && !isStreamPaused) {
         setShowControls(false);
       }
-    }, 2500);
-  };
+    }, 2800);
+  }, [isPlaying, playerMode, activeMenu, showEpisodeDrawer, isStreamPaused]);
+
+  // Auto-hide controls smoothly once playback starts (important for cross-origin iframes where parent onMouseMove doesn't fire)
+  useEffect(() => {
+    if (!isPlaying || isStreamPaused || activeMenu || showEpisodeDrawer || !showControls) return;
+    if (controlsTimeoutRef.current) {
+      window.clearTimeout(controlsTimeoutRef.current);
+    }
+    controlsTimeoutRef.current = window.setTimeout(() => {
+      setShowControls(false);
+    }, 2800);
+    return () => {
+      if (controlsTimeoutRef.current) {
+        window.clearTimeout(controlsTimeoutRef.current);
+      }
+    };
+  }, [isPlaying, isStreamPaused, activeMenu, showEpisodeDrawer, showControls]);
 
   // Effective native playback URL (direct CDN first, seamless /api/stream-proxy fallback on CORS/network failure)
   const rawNativeSource =
@@ -1295,7 +1429,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }`}
     >
       {/* Pure Pitch-Black Loading Stage (zero labels, spinner only) */}
-      {showDarkLoadingStage && (
+      {showDarkLoadingStage && !isStreamPaused && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-black pointer-events-none">
           <Loader2 className="w-10 h-10 text-white/85 animate-spin" />
         </div>
@@ -1304,29 +1438,57 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       {/* 1. EMBED FALLBACK PLAYER (for titles without a direct CDN/HLS link) */}
       {playerMode === 'stream' && !isResolvingServer && activeStreamSource.url && (
         <div className="w-full h-full relative bg-black overflow-hidden">
-          <iframe
-            key={`player-frame-${activeServer}-${currentSeason}-${currentEpisode}-${iframeKey}`}
-            data-mullahmax-player="true"
-            src={activeStreamSource.url}
-            title={media.title}
-            onLoad={(e) => {
-              injectAdShieldIntoIframe(e.currentTarget);
-              setIframeLoaded(true);
-              setRevealTimedOut(true);
-              setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
-            }}
-            onError={() => {
-              if (serverSwitchMode === 'auto') {
-                advanceAutoServer(activeServer);
-              }
-            }}
-            referrerPolicy="origin"
-            allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; accelerometer; gyroscope; clipboard-write; web-share"
-            allowFullScreen
-            className={`w-full h-full border-0 bg-black transition-opacity duration-150 ${
-              iframeLoaded || revealTimedOut ? 'opacity-100' : 'opacity-0'
-            }`}
-          />
+          {!iframeSuspended && (
+            <iframe
+              ref={iframeRef}
+              key={`player-frame-${activeServer}-${currentSeason}-${currentEpisode}-${iframeKey}`}
+              data-mullahmax-player="true"
+              src={activeStreamSource.url}
+              title={media.title}
+              onLoad={(e) => {
+                injectAdShieldIntoIframe(e.currentTarget);
+                setIframeLoaded(true);
+                setRevealTimedOut(true);
+                if (!isStreamPaused) {
+                  setIsPlaying(true);
+                }
+                setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
+              }}
+              onError={() => {
+                if (serverSwitchMode === 'auto') {
+                  advanceAutoServer(activeServer);
+                }
+              }}
+              referrerPolicy="origin"
+              allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; accelerometer; gyroscope; clipboard-write; web-share"
+              allowFullScreen
+              className={`w-full h-full border-0 bg-black transition-opacity duration-150 ${
+                iframeLoaded || revealTimedOut ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
+
+          {isStreamPaused && (
+            <div
+              onClick={togglePlay}
+              className="absolute inset-0 z-25 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 cursor-pointer"
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePlay();
+                }}
+                aria-label="Resume playback"
+                className="w-20 h-20 rounded-full bg-white/15 hover:bg-rose-600 border border-white/25 flex items-center justify-center text-white transition-all hover:scale-105 cursor-pointer shadow-2xl"
+              >
+                <Play className="w-9 h-9 fill-current ml-1" />
+              </button>
+              <span className="text-xs font-semibold text-white/80 tracking-wide">
+                Paused • Click or press Space to resume
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -1345,6 +1507,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
             }}
             onWaiting={() => setIsLoading(true)}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
             onPlaying={() => {
               setIsLoading(false);
               setIsPlaying(true);
@@ -1495,26 +1659,48 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
       </div>
 
-      {/* Edge hover detector so the bottom bar stays reachable in embed mode even after auto-hide */}
+      {/* Edge hover detectors so top/bottom controls stay reachable in embed mode even after auto-hide */}
       {playerMode === 'stream' && !showControls && !activeMenu && (
-        <div
-          onMouseEnter={handleMouseMove}
-          onMouseMove={handleMouseMove}
-          className="absolute bottom-0 left-0 right-0 h-5 z-30"
-        />
+        <>
+          <div
+            onMouseEnter={handleMouseMove}
+            onMouseMove={handleMouseMove}
+            className="absolute top-0 left-0 right-0 h-10 z-30"
+          />
+          <div
+            onMouseEnter={handleMouseMove}
+            onMouseMove={handleMouseMove}
+            className="absolute bottom-0 left-0 right-0 h-10 z-30"
+          />
+        </>
       )}
 
-      {/* UNIFIED BOTTOM PLAYER BAR (Red Progress + Red Volume + Server / Quality / Audio / Subtitles) */}
+      {/* UNIFIED BOTTOM PLAYER BAR (Play/Pause + Red Progress + Red Volume + Server / Quality / Audio / Subtitles) */}
       <div
         onClick={(e) => e.stopPropagation()}
+        onMouseMove={handleMouseMove}
         className={`absolute bottom-0 left-0 right-0 px-4 sm:px-6 pb-4 pt-10 bg-gradient-to-t from-black/95 via-black/75 to-transparent z-40 transition-opacity duration-200 ${
           showControls || !isPlaying || activeMenu || showDarkLoadingStage
             ? 'opacity-100'
             : 'opacity-0 pointer-events-none'
         }`}
       >
-        {/* Row 1: Red Progress Bar + Time + Speaker + Red Volume Bar + Fullscreen */}
+        {/* Row 1: Play/Pause + Red Progress Bar + Time + Speaker + Red Volume Bar + Fullscreen */}
         <div className="flex items-center gap-3.5 mb-3">
+          <button
+            type="button"
+            onClick={togglePlay}
+            className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer shrink-0"
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+          >
+            {isPlaying ? (
+              <Pause className="w-4 h-4 fill-current" />
+            ) : (
+              <Play className="w-4 h-4 fill-current ml-0.5" />
+            )}
+          </button>
+
           <div className="group relative flex-1 h-4 flex items-center">
             <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden relative">
               <div
