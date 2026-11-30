@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Play,
-  Pause,
-  Volume2,
-  VolumeX,
   Maximize2,
   Minimize2,
   X,
@@ -13,10 +9,8 @@ import {
   Loader2,
   ChevronLeft,
   ChevronRight,
-  Captions,
   Check,
   Server,
-  Music2,
 } from 'lucide-react';
 import Hls from 'hls.js';
 import { MediaItem } from '../../types';
@@ -52,16 +46,6 @@ interface VideoPlayerModalProps {
   episodeNumber?: number;
   onClose: () => void;
   onSelectEpisode?: (seasonNum: number, episodeNum: number) => void;
-}
-
-interface HlsQualityOption {
-  index: number;
-  label: string;
-}
-
-interface TrackOption {
-  id: number;
-  label: string;
 }
 
 const DEFAULT_FALLBACK_QUEUE: AnyServerId[] = isNestedPreviewFrame()
@@ -105,7 +89,6 @@ const DEPRECATED_QUEUE_SERVERS = new Set<AnyServerId>([
   'primesrc',
   ...(isNestedPreviewFrame() ? (['autoembed', 'vidsrc_wtf'] as AnyServerId[]) : []),
 ]);
-const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   media,
@@ -118,11 +101,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const clickTimerRef = useRef<number | null>(null);
   const resumeAppliedRef = useRef<boolean>(false);
   const controlsTimeoutRef = useRef<number | null>(null);
   const lastSavedProgressSecRef = useRef<number>(0);
-  const lastEmbedMessageTimeRef = useRef<number>(0);
   const resolvedIdentityRef = useRef<string>('');
   const latestMediaRef = useRef<MediaItem>(media);
   latestMediaRef.current = media;
@@ -263,33 +244,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     initialCachedSources
   );
 
-  // Native HTML5 / HLS & Stream media controls state
+  // Top header & playback status state (video/embed uses its own player controls)
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isStreamPaused, setIsStreamPaused] = useState(false);
-  const [iframeSuspended, setIframeSuspended] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [bufferedTime, setBufferedTime] = useState(0);
-  const [volume, setVolume] = useState(0.9);
-  const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [playbackSpeed, setPlaybackSpeed] = useState(1);
-  const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [showEpisodeDrawer, setShowEpisodeDrawer] = useState(false);
-  const [activeMenu, setActiveMenu] = useState<'server' | 'quality' | 'audio' | 'captions' | null>(
-    null
-  );
-
-  // HLS Quality / Audio / Subtitle track lists
-  const [qualityLevels, setQualityLevels] = useState<HlsQualityOption[]>([]);
-  const [hasHdFloor, setHasHdFloor] = useState<boolean>(false);
-  const [selectedQualityIndex, setSelectedQualityIndex] = useState<number>(-1);
-  const [audioTracks, setAudioTracks] = useState<TrackOption[]>([]);
-  const [selectedAudioTrack, setSelectedAudioTrack] = useState<number>(0);
-  const [subtitleTracks, setSubtitleTracks] = useState<TrackOption[]>([]);
-  const [selectedSubtitleTrack, setSelectedSubtitleTrack] = useState<number>(-1);
+  const [showServerMenu, setShowServerMenu] = useState(false);
 
   const [startAtSeconds, setStartAtSeconds] = useState<number>(() => {
     const localResume = getSavedResumeSeconds(media.id, seasonNumber || 1, episodeNumber || 1);
@@ -432,7 +393,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   // Never keep the stream embed hidden behind the loading curtain if a subresource tracker stalls onload
   useEffect(() => {
     setRevealTimedOut(false);
-    if (isResolvingServer || playerMode !== 'stream' || iframeLoaded || isStreamPaused) return;
+    if (isResolvingServer || playerMode !== 'stream' || iframeLoaded) return;
 
     const revealTimer = window.setTimeout(() => {
       setRevealTimedOut(true);
@@ -440,32 +401,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }, 2000);
 
     return () => window.clearTimeout(revealTimer);
-  }, [isResolvingServer, playerMode, iframeLoaded, isStreamPaused, activeServer, currentSeason, currentEpisode, iframeKey]);
-
-  // Reset stream pause state ONLY when changing title, episode, mode, or server
-  useEffect(() => {
-    setIsStreamPaused(false);
-    setIframeSuspended(false);
-    if (playerMode === 'stream') {
-      setDuration(media.durationMinutes ? media.durationMinutes * 60 : 0);
-      setCurrentTime(startAtSeconds > 0 ? startAtSeconds : 0);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [media.id, media.durationMinutes, currentSeason, currentEpisode, activeServer, playerMode]);
-
-  // Keep elapsed playback timer moving in stream mode even when external embeds do not emit timeupdate events
-  useEffect(() => {
-    if (playerMode !== 'stream' || !isPlaying || isStreamPaused || isResolvingServer) return;
-    const timer = window.setInterval(() => {
-      if (Date.now() - lastEmbedMessageTimeRef.current < 2500) return;
-      setCurrentTime((prev) => {
-        const next = prev + 1;
-        if (duration > 0 && next > duration) return duration;
-        return next;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [playerMode, isPlaying, isStreamPaused, isResolvingServer, duration]);
+  }, [isResolvingServer, playerMode, iframeLoaded, activeServer, currentSeason, currentEpisode, iframeKey]);
 
   const advanceAutoServer = useCallback(
     (failedId: AnyServerId) => {
@@ -495,7 +431,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       isResolvingServer ||
       playerMode !== 'stream' ||
       iframeLoaded ||
-      isStreamPaused ||
       serverProbeStatus === 'exhausted'
     ) {
       return;
@@ -511,7 +446,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     isResolvingServer,
     playerMode,
     iframeLoaded,
-    isStreamPaused,
     serverProbeStatus,
     activeServer,
     advanceAutoServer,
@@ -710,19 +644,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       const effEpisode = typeof evEpisode === 'number' && evEpisode > 0 ? evEpisode : currentEpisode;
 
       if (playerEvent === 'play') {
-        lastEmbedMessageTimeRef.current = Date.now();
         setIsPlaying(true);
-        setIsStreamPaused(false);
-        setIframeSuspended(false);
         setIframeLoaded(true);
       } else if (playerEvent === 'pause' || playerEvent === 'seeked') {
-        lastEmbedMessageTimeRef.current = Date.now();
         if (playerEvent === 'pause') {
           setIsPlaying(false);
-          setIsStreamPaused(true);
         }
-        if (curSec > 0) setCurrentTime(curSec);
-        if (totalSec > 0) setDuration(totalSec);
         if (curSec > 5) {
           saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
           if (totalSec > 0) {
@@ -735,12 +662,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           }
         }
       } else if (playerEvent === 'timeupdate') {
-        lastEmbedMessageTimeRef.current = Date.now();
         setIsPlaying(true);
-        setIsStreamPaused(false);
         setIframeLoaded(true);
-        if (curSec > 0) setCurrentTime(curSec);
-        if (totalSec > 0) setDuration(totalSec);
         if (curSec > 5 && Math.abs(curSec - lastSavedProgressSecRef.current) >= 5) {
           lastSavedProgressSecRef.current = curSec;
           saveResumeSeconds(media.id, curSec, effSeason, effEpisode);
@@ -779,151 +702,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     handleNavigateEpisode,
   ]);
 
-  const controlEmbedPlayback = useCallback((action: 'play' | 'pause'): boolean => {
-    const iframe = iframeRef.current;
-    if (!iframe) return false;
-
-    let controlledSameOrigin = false;
-    try {
-      const doc = iframe.contentDocument || iframe.contentWindow?.document;
-      if (doc) {
-        const videos = doc.querySelectorAll('video');
-        if (videos.length > 0) {
-          videos.forEach((v) => {
-            if (action === 'pause') v.pause();
-            else void v.play().catch(() => {});
-          });
-          controlledSameOrigin = true;
-        }
-      }
-    } catch {
-      // Cross-origin frame: use postMessage + suspension fallback below
-    }
-
-    try {
-      const win = iframe.contentWindow;
-      if (win) {
-        win.postMessage({ type: action }, '*');
-        win.postMessage({ action }, '*');
-        win.postMessage({ event: action }, '*');
-        win.postMessage(
-          JSON.stringify({ event: 'command', func: action === 'pause' ? 'pauseVideo' : 'playVideo' }),
-          '*'
-        );
-      }
-    } catch {}
-
-    return controlledSameOrigin;
-  }, []);
-
-  const togglePlay = useCallback(() => {
-    setActiveMenu(null);
-    setShowControls(true);
-
-    if (playerMode === 'stream') {
-      if (!isStreamPaused) {
-        if (currentTime > 5) {
-          saveResumeSeconds(media.id, currentTime, currentSeason, currentEpisode);
-          setStartAtSeconds(Math.floor(currentTime));
-        }
-        const sameOriginPaused = controlEmbedPlayback('pause');
-        setIsStreamPaused(true);
-        setIsPlaying(false);
-        if (!sameOriginPaused) {
-          setIframeSuspended(true);
-        }
-      } else {
-        setIsStreamPaused(false);
-        setIsPlaying(true);
-        if (iframeSuspended) {
-          setIframeSuspended(false);
-          setIframeLoaded(false);
-          setRevealTimedOut(false);
-          setIframeKey((k) => k + 1);
-        } else {
-          controlEmbedPlayback('play');
-        }
-      }
-      return;
-    }
-
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      video.play().then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
-    } else {
-      video.pause();
-      setIsPlaying(false);
-    }
-  }, [
-    playerMode,
-    isStreamPaused,
-    iframeSuspended,
-    currentTime,
-    media.id,
-    currentSeason,
-    currentEpisode,
-    controlEmbedPlayback,
-  ]);
-
-  const skipTime = useCallback((seconds: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const next = Math.min(video.duration || 0, Math.max(0, video.currentTime + seconds));
-    video.currentTime = next;
-    setCurrentTime(next);
-  }, []);
-
-  const toggleMute = useCallback(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    const nextMuted = !isMuted;
-    setIsMuted(nextMuted);
-    video.muted = nextMuted;
-  }, [isMuted]);
-
-  const adjustVolume = useCallback((delta: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    const nextVol = Math.min(1, Math.max(0, Number((volume + delta).toFixed(2))));
-    setVolume(nextVol);
-    setIsMuted(nextVol === 0);
-    video.volume = nextVol;
-    video.muted = nextVol === 0;
-  }, [volume]);
-
-  const applySubtitleTrack = useCallback((trackIdx: number) => {
-    const hls = hlsRef.current;
-    const video = videoRef.current;
-    setSelectedSubtitleTrack(trackIdx);
-    const enabled = trackIdx >= 0;
-    setCaptionsEnabled(enabled);
-
-    if (hls && hls.subtitleTracks.length > 0 && trackIdx < hls.subtitleTracks.length) {
-      hls.subtitleTrack = trackIdx;
-    }
-
-    if (video) {
-      const tracks = video.textTracks;
-      for (let i = 0; i < tracks.length; i++) {
-        tracks[i].mode = enabled && i === trackIdx ? 'showing' : 'hidden';
-      }
-    }
-  }, []);
-
-  const toggleCaptions = useCallback(() => {
-    const nextEnabled = !captionsEnabled;
-    if (!nextEnabled) {
-      applySubtitleTrack(-1);
-      return;
-    }
-    if (subtitleTracks.length > 0 || (videoRef.current && videoRef.current.textTracks.length > 0)) {
-      applySubtitleTrack(0);
-    } else {
-      setCaptionsEnabled(false);
-    }
-  }, [captionsEnabled, subtitleTracks.length, applySubtitleTrack]);
-
   const toggleFullscreen = useCallback(() => {
     if (!containerRef.current) return;
     if (!document.fullscreenElement) {
@@ -933,35 +711,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, []);
 
-  const handleVideoClick = () => {
-    if (clickTimerRef.current) {
-      window.clearTimeout(clickTimerRef.current);
-      clickTimerRef.current = null;
-      return;
-    }
-    clickTimerRef.current = window.setTimeout(() => {
-      clickTimerRef.current = null;
-      togglePlay();
-    }, 180);
-  };
-
-  const handleVideoDoubleClick = () => {
-    if (clickTimerRef.current) {
-      window.clearTimeout(clickTimerRef.current);
-      clickTimerRef.current = null;
-    }
-    toggleFullscreen();
-  };
-
-  // Full keyboard navigation (VLC / Netflix hotkeys)
+  // Keyboard shortcuts for closing modal & fullscreen while letting the movie player handle its own playback keys
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const targetTag = (e.target as HTMLElement)?.tagName;
       if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
 
       if (e.key === 'Escape') {
-        if (activeMenu) {
-          setActiveMenu(null);
+        if (showServerMenu) {
+          setShowServerMenu(false);
           return;
         }
         if (showEpisodeDrawer) {
@@ -972,49 +730,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         return;
       }
 
-      if (e.key === ' ' || e.key === 'Backspace' || e.key === 'k' || e.key === 'K') {
-        e.preventDefault();
-        togglePlay();
-      } else if (e.key === 'f' || e.key === 'F') {
+      if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         toggleFullscreen();
-      } else if (playerMode !== 'offline' && playerMode !== 'native') {
-        return;
-      } else if (e.key === 'ArrowLeft' || e.key === 'j' || e.key === 'J') {
-        e.preventDefault();
-        skipTime(-10);
-      } else if (e.key === 'ArrowRight' || e.key === 'l' || e.key === 'L') {
-        e.preventDefault();
-        skipTime(10);
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        adjustVolume(0.1);
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        adjustVolume(-0.1);
-      } else if (e.key === 'm' || e.key === 'M') {
-        e.preventDefault();
-        toggleMute();
-      } else if (e.key === 'c' || e.key === 'C') {
-        e.preventDefault();
-        toggleCaptions();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    playerMode,
-    activeMenu,
-    showEpisodeDrawer,
-    onClose,
-    togglePlay,
-    skipTime,
-    adjustVolume,
-    toggleMute,
-    toggleFullscreen,
-    toggleCaptions,
-  ]);
+  }, [showServerMenu, showEpisodeDrawer, onClose, toggleFullscreen]);
 
   const handleMouseMove = useCallback(() => {
     setShowControls(true);
@@ -1022,15 +746,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       window.clearTimeout(controlsTimeoutRef.current);
     }
     controlsTimeoutRef.current = window.setTimeout(() => {
-      if ((isPlaying || playerMode === 'stream') && !activeMenu && !showEpisodeDrawer && !isStreamPaused) {
+      if ((isPlaying || playerMode === 'stream') && !showServerMenu && !showEpisodeDrawer) {
         setShowControls(false);
       }
     }, 2800);
-  }, [isPlaying, playerMode, activeMenu, showEpisodeDrawer, isStreamPaused]);
+  }, [isPlaying, playerMode, showServerMenu, showEpisodeDrawer]);
 
-  // Auto-hide controls smoothly once playback starts (important for cross-origin iframes where parent onMouseMove doesn't fire)
+  // Auto-hide top header smoothly once playback starts
   useEffect(() => {
-    if (!isPlaying || isStreamPaused || activeMenu || showEpisodeDrawer || !showControls) return;
+    if (!isPlaying || showServerMenu || showEpisodeDrawer || !showControls) return;
     if (controlsTimeoutRef.current) {
       window.clearTimeout(controlsTimeoutRef.current);
     }
@@ -1042,7 +766,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         window.clearTimeout(controlsTimeoutRef.current);
       }
     };
-  }, [isPlaying, isStreamPaused, activeMenu, showEpisodeDrawer, showControls]);
+  }, [isPlaying, showServerMenu, showEpisodeDrawer, showControls]);
 
   // Effective native playback URL (direct CDN first, seamless /api/stream-proxy fallback on CORS/network failure)
   const rawNativeSource =
@@ -1126,11 +850,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
 
     setIsLoading(true);
-    setQualityLevels([]);
-    setHasHdFloor(false);
-    setSelectedQualityIndex(-1);
-    setAudioTracks([]);
-    setSubtitleTracks([]);
 
     const attemptAutoPlay = () => {
       video
@@ -1141,7 +860,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         })
         .catch(() => {
           video.muted = true;
-          setIsMuted(true);
           video
             .play()
             .then(() => {
@@ -1246,40 +964,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           }
           hls.startLevel = preferredHd.index;
           hls.nextAutoLevel = preferredHd.index;
-          setHasHdFloor(true);
         } else if (!supportsHevc && avcIndices.length > 0 && avcIndices.length < rawLevels.length) {
           // If browser doesn't decode HEVC cleanly and H.264 levels exist, lock to highest compatible H.264
           hls.nextLevel = avcIndices[avcIndices.length - 1];
         }
 
-        const levels: HlsQualityOption[] = [...displayLevels]
-          .sort((a, b) => b.effectiveHeight - a.effectiveHeight || b.lvl.bitrate - a.lvl.bitrate)
-          .map(({ lvl, index, effectiveHeight }) => ({
-            index,
-            label: lvl.height ? `${lvl.height}p` : `${effectiveHeight}p`,
-          }));
-
-        setQualityLevels(levels);
         attemptAutoPlay();
-      });
-
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_ev, data) => {
-        setAudioTracks(
-          data.audioTracks.map((tr, idx) => ({
-            id: idx,
-            label: tr.name || tr.lang?.toUpperCase() || `Audio ${idx + 1}`,
-          }))
-        );
-        if (hls.audioTrack >= 0) setSelectedAudioTrack(hls.audioTrack);
-      });
-
-      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_ev, data) => {
-        setSubtitleTracks(
-          data.subtitleTracks.map((tr, idx) => ({
-            id: idx,
-            label: tr.name || tr.lang?.toUpperCase() || `Track ${idx + 1}`,
-          }))
-        );
       });
 
       hls.on(Hls.Events.ERROR, (_ev, data) => {
@@ -1303,7 +993,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             const lowerLevel = Math.max(minAllowed, hls.currentLevel - 1);
             hls.nextLevel = lowerLevel;
             hls.currentLevel = lowerLevel;
-            setSelectedQualityIndex(lowerLevel);
           }
           hls.startLoad();
           return;
@@ -1340,13 +1029,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (!video) return;
     const cur = video.currentTime;
     const dur = video.duration || 1;
-    setCurrentTime(cur);
-    setDuration(dur);
     setIsLoading(false);
-
-    if (video.buffered && video.buffered.length > 0) {
-      setBufferedTime(video.buffered.end(video.buffered.length - 1));
-    }
 
     if (cur > 5 && Math.abs(cur - lastSavedProgressSecRef.current) >= 5) {
       lastSavedProgressSecRef.current = cur;
@@ -1354,35 +1037,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       saveResumeSeconds(media.id, cur, currentSeason, currentEpisode);
       updateWatchProgress(media.id, progressPct, currentSeason, currentEpisode);
     }
-  };
-
-  const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseFloat(e.target.value);
-    if (videoRef.current) {
-      videoRef.current.currentTime = val;
-      setCurrentTime(val);
-    }
-  };
-
-  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = parseFloat(e.target.value);
-    setVolume(val);
-    setIsMuted(val === 0);
-    if (videoRef.current) {
-      videoRef.current.volume = val;
-      videoRef.current.muted = val === 0;
-    }
-  };
-
-  const formatTime = (secs: number) => {
-    if (!Number.isFinite(secs) || isNaN(secs)) return '00:00';
-    const h = Math.floor(secs / 3600);
-    const m = Math.floor((secs % 3600) / 60);
-    const s = Math.floor(secs % 60);
-    if (h > 0) {
-      return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    }
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
   const serverLabelForId = (id: AnyServerId) => {
@@ -1393,7 +1047,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const handleSelectManualServer = (target: 'direct' | AnyServerId) => {
     setServerSwitchMode('manual');
     setServerProbeStatus('manual');
-    setActiveMenu(null);
+    setShowServerMenu(false);
 
     if (target === 'direct' && directCandidates.length > 0) {
       const cand = directCandidates[0];
@@ -1454,16 +1108,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     (playerMode === 'stream' && (isResolvingServer || (!iframeLoaded && !revealTimedOut))) ||
     ((playerMode === 'native' || playerMode === 'offline') && isLoading);
 
-  const hideCursor =
-    (playerMode === 'native' || playerMode === 'offline') &&
-    isPlaying &&
-    !showControls &&
-    !activeMenu &&
-    !showEpisodeDrawer;
-
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-  const bufferedPct = duration > 0 ? Math.min(100, (bufferedTime / duration) * 100) : 0;
-  const volumePct = isMuted ? 0 : Math.round(volume * 100);
   const topSubtitleText =
     media.type === 'series'
       ? `Season ${currentSeason} • Episode ${currentEpisode}`
@@ -1474,86 +1118,59 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       ref={containerRef}
       onMouseMove={handleMouseMove}
       onMouseLeave={() => {
-        if ((isPlaying || playerMode === 'stream') && !activeMenu) setShowControls(false);
+        if ((isPlaying || playerMode === 'stream') && !showServerMenu) setShowControls(false);
       }}
-      className={`fixed inset-0 z-50 bg-black flex items-center justify-center select-none overflow-hidden ${
-        hideCursor ? 'cursor-none' : ''
-      }`}
+      className="fixed inset-0 z-50 bg-black flex items-center justify-center select-none overflow-hidden"
     >
       {/* Pure Pitch-Black Loading Stage (zero labels, spinner only) */}
-      {showDarkLoadingStage && !isStreamPaused && (
+      {showDarkLoadingStage && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-black pointer-events-none">
           <Loader2 className="w-10 h-10 text-white/85 animate-spin" />
         </div>
       )}
 
-      {/* 1. EMBED FALLBACK PLAYER (for titles without a direct CDN/HLS link) */}
+      {/* 1. EMBED FALLBACK PLAYER (uses its own built-in player controls with zero bottom overlay) */}
       {playerMode === 'stream' && !isResolvingServer && activeStreamSource.url && (
         <div className="w-full h-full relative bg-black overflow-hidden">
-          {!iframeSuspended && (
-            <iframe
-              ref={iframeRef}
-              key={`player-frame-${activeServer}-${currentSeason}-${currentEpisode}-${iframeKey}`}
-              data-mullahmax-player="true"
-              src={activeStreamSource.url}
-              title={media.title}
-              sandbox={
-                SANDBOX_SAFE_SERVERS.has(activeServer)
-                  ? 'allow-scripts allow-same-origin allow-forms allow-presentation'
-                  : undefined
+          <iframe
+            ref={iframeRef}
+            key={`player-frame-${activeServer}-${currentSeason}-${currentEpisode}-${iframeKey}`}
+            data-mullahmax-player="true"
+            src={activeStreamSource.url}
+            title={media.title}
+            sandbox={
+              SANDBOX_SAFE_SERVERS.has(activeServer)
+                ? 'allow-scripts allow-same-origin allow-forms allow-presentation'
+                : undefined
+            }
+            onLoad={(e) => {
+              injectAdShieldIntoIframe(e.currentTarget);
+              setIframeLoaded(true);
+              setRevealTimedOut(true);
+              setIsPlaying(true);
+              setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
+            }}
+            onError={() => {
+              if (serverSwitchMode === 'auto') {
+                advanceAutoServer(activeServer);
               }
-              onLoad={(e) => {
-                injectAdShieldIntoIframe(e.currentTarget);
-                setIframeLoaded(true);
-                setRevealTimedOut(true);
-                if (!isStreamPaused) {
-                  setIsPlaying(true);
-                }
-                setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
-              }}
-              onError={() => {
-                if (serverSwitchMode === 'auto') {
-                  advanceAutoServer(activeServer);
-                }
-              }}
-              referrerPolicy="origin"
-              allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; accelerometer; gyroscope; clipboard-write; web-share"
-              allowFullScreen
-              className={`w-full h-full border-0 bg-black transition-opacity duration-150 ${
-                iframeLoaded || revealTimedOut ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
-          )}
-
-          {isStreamPaused && (
-            <div
-              onClick={togglePlay}
-              className="absolute inset-0 z-25 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 cursor-pointer"
-            >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  togglePlay();
-                }}
-                aria-label="Resume playback"
-                className="w-20 h-20 rounded-full bg-white/15 hover:bg-rose-600 border border-white/25 flex items-center justify-center text-white transition-all hover:scale-105 cursor-pointer shadow-2xl"
-              >
-                <Play className="w-9 h-9 fill-current ml-1" />
-              </button>
-              <span className="text-xs font-semibold text-white/80 tracking-wide">
-                Paused • Click or press Space to resume
-              </span>
-            </div>
-          )}
+            }}
+            referrerPolicy="origin"
+            allow="autoplay *; fullscreen *; encrypted-media *; picture-in-picture *; accelerometer; gyroscope; clipboard-write; web-share"
+            allowFullScreen
+            className={`w-full h-full border-0 bg-black transition-opacity duration-150 ${
+              iframeLoaded || revealTimedOut ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
         </div>
       )}
 
-      {/* 2. NETFLIX / VLC NATIVE HTML5 & HLS MEDIA PLAYER */}
+      {/* 2. NATIVE HTML5 & HLS MEDIA PLAYER (uses the movie's own native player controls) */}
       {(playerMode === 'offline' || playerMode === 'native') && (
         <div className="relative w-full h-full flex items-center justify-center bg-black overflow-hidden">
           <video
             ref={videoRef}
+            controls
             playsInline
             autoPlay
             preload="auto"
@@ -1579,13 +1196,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               const video = videoRef.current;
               if (video) {
                 const dur = video.duration || 0;
-                setDuration(dur);
-                video.playbackRate = playbackSpeed;
-                video.volume = volume;
-                video.muted = isMuted;
                 if (!resumeAppliedRef.current && startAtSeconds > 5 && (!dur || startAtSeconds < dur - 10)) {
                   video.currentTime = startAtSeconds;
-                  setCurrentTime(startAtSeconds);
                 }
                 resumeAppliedRef.current = true;
               }
@@ -1600,9 +1212,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 handleNavigateEpisode(1);
               }
             }}
-            onClick={handleVideoClick}
-            onDoubleClick={handleVideoDoubleClick}
-            className={`w-full h-full object-contain ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
+            className="w-full h-full object-contain bg-black"
           >
             {proxiedSubtitleUrl && (
               <track
@@ -1613,23 +1223,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               />
             )}
           </video>
-
-          {!isPlaying && !isLoading && (
-            <button
-              onClick={togglePlay}
-              aria-label="Play"
-              className="absolute flex items-center justify-center text-white/90 hover:text-white hover:scale-110 transition-transform cursor-pointer drop-shadow-2xl"
-            >
-              <Play className="w-16 h-16 sm:w-20 sm:h-20 fill-current ml-1" />
-            </button>
-          )}
         </div>
       )}
 
-      {/* TOP PLAYER HEADER (Back arrow, Title + Season/Episode or Year, Episode drawer + Fullscreen) */}
+      {/* TOP PLAYER HEADER (Back arrow, Title + Season/Episode or Year, Episodes, Server switcher, Fullscreen) */}
       <div
         className={`absolute top-0 left-0 right-0 px-4 sm:px-6 pt-4 pb-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-start justify-between z-40 pointer-events-none transition-opacity duration-200 ${
-          showDarkLoadingStage || showControls || !isPlaying || activeMenu ? 'opacity-100' : 'opacity-0'
+          showDarkLoadingStage || showControls || !isPlaying || showServerMenu ? 'opacity-100' : 'opacity-0'
         }`}
       >
         <div className="pointer-events-auto flex items-center gap-3 min-w-0">
@@ -1701,6 +1301,118 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </button>
           )}
 
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowServerMenu((prev) => !prev)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border backdrop-blur-md transition-colors cursor-pointer ${
+                showServerMenu
+                  ? 'bg-[#252A36] text-white border-white/25'
+                  : 'bg-black/60 text-white/85 border-white/10 hover:text-white hover:bg-white/10'
+              }`}
+              aria-label="Switch Server"
+            >
+              <Server className="w-3.5 h-3.5 text-white/75" />
+              <span className="hidden sm:inline">Server</span>
+            </button>
+
+            {showServerMenu && (
+              <div className="absolute top-11 right-0 w-60 rounded-xl bg-[#13161E]/95 border border-white/15 backdrop-blur-xl shadow-2xl p-2 text-xs z-50">
+                <div className="flex items-center justify-between px-2 py-1.5 mb-1 border-b border-white/10">
+                  <span className="text-[11px] font-semibold text-white/75">Playback Mode</span>
+                  <div className="flex items-center gap-1 bg-black/50 p-0.5 rounded-md border border-white/10">
+                    <button
+                      type="button"
+                      onClick={handleEnableAutoServer}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                        serverSwitchMode === 'auto'
+                          ? 'bg-[#E50914] text-white'
+                          : 'text-white/60 hover:text-white'
+                      }`}
+                    >
+                      Auto
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setServerSwitchMode('manual');
+                        setServerProbeStatus('manual');
+                      }}
+                      className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
+                        serverSwitchMode === 'manual'
+                          ? 'bg-white text-black'
+                          : 'text-white/60 hover:text-white'
+                      }`}
+                    >
+                      Manual
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-0.5 max-h-48 overflow-y-auto no-scrollbar">
+                  {directCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectManualServer('direct')}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+                        playerMode === 'native'
+                          ? 'bg-white/12 text-white font-semibold'
+                          : 'text-slate-300 hover:bg-white/8'
+                      }`}
+                    >
+                      <span>Direct HD</span>
+                      {playerMode === 'native' && <Check className="w-3.5 h-3.5 text-white" />}
+                    </button>
+                  )}
+
+                  {serverQueue.map((srvId) => {
+                    const isCurrent = playerMode === 'stream' && activeServer === srvId;
+                    const isFailed = failedServers.includes(srvId);
+                    return (
+                      <button
+                        key={srvId}
+                        type="button"
+                        onClick={() => handleSelectManualServer(srvId)}
+                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+                          isCurrent
+                            ? 'bg-white/12 text-white font-semibold'
+                            : isFailed
+                              ? 'text-white/40 hover:bg-white/8 hover:text-white/75'
+                              : 'text-slate-200 hover:bg-white/8'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <span>{serverLabelForId(srvId)}</span>
+                          {isFailed && (
+                            <span className="text-[10px] text-rose-400/80">unavailable</span>
+                          )}
+                        </span>
+                        {isCurrent && <Check className="w-3.5 h-3.5 text-white" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-1.5 pt-1.5 border-t border-white/10 px-2 py-1 text-[11px] text-white/55 flex items-center gap-1.5">
+                  {(serverProbeStatus === 'searching' || serverProbeStatus === 'switching') && (
+                    <Loader2 className="w-3 h-3 animate-spin text-white/70 shrink-0" />
+                  )}
+                  <span>
+                    {serverProbeStatus === 'searching'
+                      ? 'Finding working server...'
+                      : serverProbeStatus === 'switching'
+                        ? 'Switching to next server...'
+                        : serverProbeStatus === 'manual'
+                          ? 'Manual server selected'
+                          : serverProbeStatus === 'exhausted'
+                            ? 'Select a server manually'
+                            : 'Found • Search stopped'}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={toggleFullscreen}
@@ -1716,459 +1428,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
       </div>
 
-      {/* Edge hover detectors so top/bottom controls stay reachable in embed mode even after auto-hide */}
-      {playerMode === 'stream' && !showControls && !activeMenu && (
-        <>
-          <div
-            onMouseEnter={handleMouseMove}
-            onMouseMove={handleMouseMove}
-            className="absolute top-0 left-0 right-0 h-10 z-30"
-          />
-          <div
-            onMouseEnter={handleMouseMove}
-            onMouseMove={handleMouseMove}
-            className="absolute bottom-0 left-0 right-0 h-10 z-30"
-          />
-        </>
+      {/* Top edge hover detector so top header stays reachable in embed mode even after auto-hide */}
+      {playerMode === 'stream' && !showControls && !showServerMenu && (
+        <div
+          onMouseEnter={handleMouseMove}
+          onMouseMove={handleMouseMove}
+          className="absolute top-0 left-0 right-0 h-10 z-30"
+        />
       )}
-
-      {/* UNIFIED BOTTOM PLAYER BAR (Play/Pause + Red Progress + Red Volume + Server / Quality / Audio / Subtitles) */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        onMouseMove={handleMouseMove}
-        className={`absolute bottom-0 left-0 right-0 px-4 sm:px-6 pb-4 pt-10 bg-gradient-to-t from-black/95 via-black/75 to-transparent z-40 transition-opacity duration-200 ${
-          showControls || !isPlaying || activeMenu || showDarkLoadingStage
-            ? 'opacity-100'
-            : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        {/* Row 1: Play/Pause + Red Progress Bar + Time + Speaker + Red Volume Bar + Fullscreen */}
-        <div className="flex items-center gap-3.5 mb-3">
-          <button
-            type="button"
-            onClick={togglePlay}
-            className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer shrink-0"
-            aria-label={isPlaying ? 'Pause' : 'Play'}
-            title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-          >
-            {isPlaying ? (
-              <Pause className="w-4 h-4 fill-current" />
-            ) : (
-              <Play className="w-4 h-4 fill-current ml-0.5" />
-            )}
-          </button>
-
-          <div className="group relative flex-1 h-4 flex items-center">
-            <div className="w-full h-1.5 bg-white/20 rounded-full overflow-hidden relative">
-              <div
-                className="absolute left-0 top-0 bottom-0 bg-white/30 transition-all"
-                style={{ width: `${bufferedPct}%` }}
-              />
-              <div
-                className="absolute left-0 top-0 bottom-0 bg-[#E50914] transition-all"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-            {(playerMode === 'native' || playerMode === 'offline') && (
-              <input
-                type="range"
-                min={0}
-                max={duration || 100}
-                step={0.1}
-                value={currentTime}
-                onChange={handleSeek}
-                aria-label="Seek timeline"
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-              />
-            )}
-          </div>
-
-          <span className="text-xs text-white/90 font-medium tabular-nums shrink-0">
-            {duration > 0 ? `${formatTime(currentTime)} / ${formatTime(duration)}` : formatTime(currentTime)}
-          </span>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={toggleMute}
-              disabled={playerMode === 'stream'}
-              className="p-1 text-white/90 hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
-              aria-label={isMuted ? 'Unmute' : 'Mute'}
-            >
-              {isMuted || volume === 0 ? (
-                <VolumeX className="w-4 h-4" />
-              ) : (
-                <Volume2 className="w-4 h-4" />
-              )}
-            </button>
-            <div className="relative w-16 sm:w-20 h-3 flex items-center">
-              <div className="w-full h-2.5 bg-white/15 rounded-sm overflow-hidden relative">
-                <div
-                  className="absolute left-0 top-0 bottom-0 bg-[#E50914] transition-all"
-                  style={{ width: `${volumePct}%` }}
-                />
-              </div>
-              {playerMode !== 'stream' && (
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={isMuted ? 0 : volume}
-                  onChange={handleVolumeChange}
-                  aria-label="Volume"
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
-                />
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={toggleFullscreen}
-            className="p-1 text-white/85 hover:text-white transition-colors cursor-pointer shrink-0"
-            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
-          >
-            {isFullscreen ? (
-              <Minimize2 className="w-4 h-4" />
-            ) : (
-              <Maximize2 className="w-4 h-4" />
-            )}
-          </button>
-        </div>
-
-        {/* Row 2: [ Server ] [ Quality ] [ Audio ] [ Subtitles ] + Shortcut Hints */}
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-2">
-            {/* SERVER BUTTON & POPOVER */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActiveMenu((prev) => (prev === 'server' ? null : 'server'))}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  activeMenu === 'server'
-                    ? 'bg-[#252A36] text-white border-white/25'
-                    : 'bg-[#171A23]/95 text-white/90 border-white/10 hover:bg-[#222633]'
-                }`}
-              >
-                <Server className="w-3.5 h-3.5 text-white/75" />
-                <span>Server</span>
-              </button>
-
-              {activeMenu === 'server' && (
-                <div className="absolute bottom-11 left-0 w-60 rounded-xl bg-[#13161E]/95 border border-white/15 backdrop-blur-xl shadow-2xl p-2 text-xs z-50">
-                  <div className="flex items-center justify-between px-2 py-1.5 mb-1 border-b border-white/10">
-                    <span className="text-[11px] font-semibold text-white/75">Playback Mode</span>
-                    <div className="flex items-center gap-1 bg-black/50 p-0.5 rounded-md border border-white/10">
-                      <button
-                        type="button"
-                        onClick={handleEnableAutoServer}
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                          serverSwitchMode === 'auto'
-                            ? 'bg-[#E50914] text-white'
-                            : 'text-white/60 hover:text-white'
-                        }`}
-                      >
-                        Auto
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setServerSwitchMode('manual');
-                          setServerProbeStatus('manual');
-                        }}
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
-                          serverSwitchMode === 'manual'
-                            ? 'bg-white text-black'
-                            : 'text-white/60 hover:text-white'
-                        }`}
-                      >
-                        Manual
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-0.5 max-h-48 overflow-y-auto no-scrollbar">
-                    {directCandidates.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => handleSelectManualServer('direct')}
-                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
-                          playerMode === 'native'
-                            ? 'bg-white/12 text-white font-semibold'
-                            : 'text-slate-300 hover:bg-white/8'
-                        }`}
-                      >
-                        <span>Direct HD</span>
-                        {playerMode === 'native' && <Check className="w-3.5 h-3.5 text-white" />}
-                      </button>
-                    )}
-
-                    {serverQueue.map((srvId) => {
-                      const isCurrent = playerMode === 'stream' && activeServer === srvId;
-                      const isFailed = failedServers.includes(srvId);
-                      return (
-                        <button
-                          key={srvId}
-                          type="button"
-                          onClick={() => handleSelectManualServer(srvId)}
-                          className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
-                            isCurrent
-                              ? 'bg-white/12 text-white font-semibold'
-                              : isFailed
-                                ? 'text-white/40 hover:bg-white/8 hover:text-white/75'
-                                : 'text-slate-200 hover:bg-white/8'
-                          }`}
-                        >
-                          <span className="flex items-center gap-1.5">
-                            <span>{serverLabelForId(srvId)}</span>
-                            {isFailed && (
-                              <span className="text-[10px] text-rose-400/80">unavailable</span>
-                            )}
-                          </span>
-                          {isCurrent && <Check className="w-3.5 h-3.5 text-white" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="mt-1.5 pt-1.5 border-t border-white/10 px-2 py-1 text-[11px] text-white/55 flex items-center gap-1.5">
-                    {(serverProbeStatus === 'searching' || serverProbeStatus === 'switching') && (
-                      <Loader2 className="w-3 h-3 animate-spin text-white/70 shrink-0" />
-                    )}
-                    <span>
-                      {serverProbeStatus === 'searching'
-                        ? 'Finding working server...'
-                        : serverProbeStatus === 'switching'
-                          ? 'Switching to next server...'
-                          : serverProbeStatus === 'manual'
-                            ? 'Manual server selected'
-                            : serverProbeStatus === 'exhausted'
-                              ? 'Select a server manually'
-                              : 'Found • Search stopped'}
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* QUALITY BUTTON & POPOVER */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActiveMenu((prev) => (prev === 'quality' ? null : 'quality'))}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  activeMenu === 'quality'
-                    ? 'bg-[#252A36] text-white border-white/25'
-                    : 'bg-[#171A23]/95 text-white/85 border-white/10 hover:bg-[#222633]'
-                }`}
-              >
-                <span className="px-1 py-0.2 rounded border border-white/40 text-[9px] font-bold leading-tight">
-                  HD
-                </span>
-                <span>Quality</span>
-              </button>
-
-              {activeMenu === 'quality' && (
-                <div className="absolute bottom-11 left-0 w-52 rounded-xl bg-[#13161E]/95 border border-white/15 backdrop-blur-xl shadow-2xl p-2 text-xs z-50 space-y-1">
-                  <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
-                    Video Quality
-                  </div>
-                  {qualityLevels.length > 0 ? (
-                    <div className="space-y-0.5 max-h-40 overflow-y-auto no-scrollbar">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedQualityIndex(-1);
-                          if (hlsRef.current) hlsRef.current.currentLevel = -1;
-                          setActiveMenu(null);
-                        }}
-                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
-                          selectedQualityIndex === -1
-                            ? 'bg-white/15 text-white font-semibold'
-                            : 'text-slate-300 hover:bg-white/10'
-                        }`}
-                      >
-                        <span>{hasHdFloor ? 'Auto (720p–1080p+)' : 'Auto'}</span>
-                        {selectedQualityIndex === -1 && <Check className="w-3.5 h-3.5" />}
-                      </button>
-                      {qualityLevels.map((lvl) => (
-                        <button
-                          key={lvl.index}
-                          type="button"
-                          onClick={() => {
-                            setSelectedQualityIndex(lvl.index);
-                            if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
-                            setActiveMenu(null);
-                          }}
-                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
-                            selectedQualityIndex === lvl.index
-                              ? 'bg-white/15 text-white font-semibold'
-                              : 'text-slate-300 hover:bg-white/10'
-                          }`}
-                        >
-                          <span>{lvl.label}</span>
-                          {selectedQualityIndex === lvl.index && <Check className="w-3.5 h-3.5" />}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="px-2.5 py-2 text-white/70">
-                      Auto (720p–1080p+ HD)
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* AUDIO BUTTON & POPOVER */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActiveMenu((prev) => (prev === 'audio' ? null : 'audio'))}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  activeMenu === 'audio'
-                    ? 'bg-[#252A36] text-white border-white/25'
-                    : 'bg-[#171A23]/95 text-white/85 border-white/10 hover:bg-[#222633]'
-                }`}
-              >
-                <Music2 className="w-3.5 h-3.5 text-white/75" />
-                <span>Audio</span>
-              </button>
-
-              {activeMenu === 'audio' && (
-                <div className="absolute bottom-11 left-0 w-52 rounded-xl bg-[#13161E]/95 border border-white/15 backdrop-blur-xl shadow-2xl p-2 text-xs z-50 space-y-2">
-                  <div>
-                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-white/50">
-                      Audio Track
-                    </div>
-                    {audioTracks.length > 0 ? (
-                      <div className="space-y-0.5 max-h-32 overflow-y-auto no-scrollbar">
-                        {audioTracks.map((tr) => (
-                          <button
-                            key={tr.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedAudioTrack(tr.id);
-                              if (hlsRef.current) hlsRef.current.audioTrack = tr.id;
-                              setActiveMenu(null);
-                            }}
-                            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
-                              selectedAudioTrack === tr.id
-                                ? 'bg-white/15 text-white font-semibold'
-                                : 'text-slate-300 hover:bg-white/10'
-                            }`}
-                          >
-                            <span className="truncate">{tr.label}</span>
-                            {selectedAudioTrack === tr.id && <Check className="w-3.5 h-3.5" />}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="px-2.5 py-1.5 text-white/80 flex items-center justify-between">
-                        <span>Original Audio</span>
-                        <Check className="w-3.5 h-3.5" />
-                      </div>
-                    )}
-                  </div>
-
-                  {playerMode !== 'stream' && (
-                    <div className="pt-2 border-t border-white/10 px-1">
-                      <div className="px-1 text-[10px] font-bold uppercase tracking-wider text-white/50 mb-1.5">
-                        Speed
-                      </div>
-                      <div className="flex flex-wrap gap-1">
-                        {PLAYBACK_SPEEDS.map((spd) => (
-                          <button
-                            key={spd}
-                            type="button"
-                            onClick={() => {
-                              setPlaybackSpeed(spd);
-                              if (videoRef.current) videoRef.current.playbackRate = spd;
-                            }}
-                            className={`px-2 py-1 rounded text-[11px] font-mono cursor-pointer transition-colors ${
-                              playbackSpeed === spd
-                                ? 'bg-[#E50914] text-white font-bold'
-                                : 'bg-white/5 text-slate-300 hover:bg-white/15'
-                            }`}
-                          >
-                            {spd}x
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* SUBTITLES BUTTON & POPOVER */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActiveMenu((prev) => (prev === 'captions' ? null : 'captions'))}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  activeMenu === 'captions' || captionsEnabled
-                    ? 'bg-[#252A36] text-white border-white/25'
-                    : 'bg-[#171A23]/95 text-white/90 border-white/10 hover:bg-[#222633]'
-                }`}
-              >
-                <Captions className="w-3.5 h-3.5 text-white/85" />
-                <span>Subtitles</span>
-              </button>
-
-              {activeMenu === 'captions' && (
-                <div className="absolute bottom-11 left-0 w-48 rounded-xl bg-[#13161E]/95 border border-white/15 backdrop-blur-xl shadow-2xl p-2 text-xs space-y-0.5 z-50">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      applySubtitleTrack(-1);
-                      setActiveMenu(null);
-                    }}
-                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
-                      !captionsEnabled
-                        ? 'bg-white/15 text-white font-semibold'
-                        : 'text-slate-300 hover:bg-white/10'
-                    }`}
-                  >
-                    <span>Off</span>
-                    {!captionsEnabled && <Check className="w-3.5 h-3.5" />}
-                  </button>
-                  {(subtitleTracks.length > 0
-                    ? subtitleTracks
-                    : proxiedSubtitleUrl
-                    ? [{ id: 0, label: directSubtitleLabel || 'English' }]
-                    : []
-                  ).map((sub) => (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      onClick={() => {
-                        applySubtitleTrack(sub.id);
-                        setActiveMenu(null);
-                      }}
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer ${
-                        captionsEnabled && selectedSubtitleTrack === sub.id
-                          ? 'bg-white/15 text-white font-semibold'
-                          : 'text-slate-300 hover:bg-white/10'
-                      }`}
-                    >
-                      <span className="truncate">{sub.label}</span>
-                      {captionsEnabled && selectedSubtitleTrack === sub.id && (
-                        <Check className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <span className="hidden md:block text-[11px] text-white/45 tracking-tight">
-            Space / Backspace play-pause • F fullscreen • Esc back
-          </span>
-        </div>
-      </div>
 
       {/* EPISODE DRAWER FOR SERIES */}
       {showEpisodeDrawer && media.type === 'series' && (
