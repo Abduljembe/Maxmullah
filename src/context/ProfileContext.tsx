@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
@@ -588,25 +588,28 @@ export const ProfileProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return 'neutral';
   };
 
-  const getWatchProgressForMedia = (
-    media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>,
-    season?: number,
-    episode?: number
-  ): WatchHistoryEntry | undefined => {
-    const match = currentProfile.watchHistory.find((entry) =>
-      doesWatchHistoryMatchMedia(entry, media)
-    );
-    if (!match) return undefined;
-    if (
-      media.type === 'series' &&
-      typeof season === 'number' &&
-      typeof episode === 'number' &&
-      ((match.season || 1) !== season || (match.episode || 1) !== episode)
-    ) {
-      return undefined;
-    }
-    return match;
-  };
+  const getWatchProgressForMedia = useCallback(
+    (
+      media: Pick<MediaItem, 'id' | 'type' | 'tmdbId' | 'imdbId'>,
+      season?: number,
+      episode?: number
+    ): WatchHistoryEntry | undefined => {
+      const match = currentProfile.watchHistory.find((entry) =>
+        doesWatchHistoryMatchMedia(entry, media)
+      );
+      if (!match) return undefined;
+      if (
+        media.type === 'series' &&
+        typeof season === 'number' &&
+        typeof episode === 'number' &&
+        ((match.season || 1) !== season || (match.episode || 1) !== episode)
+      ) {
+        return undefined;
+      }
+      return match;
+    },
+    [currentProfile.watchHistory]
+  );
 
   const updateWatchProgress = async (
     mediaOrId: MediaItem | string,

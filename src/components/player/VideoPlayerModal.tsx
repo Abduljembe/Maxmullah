@@ -117,6 +117,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const controlsTimeoutRef = useRef<number | null>(null);
   const lastSavedProgressSecRef = useRef<number>(0);
   const resolvedIdentityRef = useRef<string>('');
+  const hasMediaStartedRef = useRef<boolean>(false);
+  const initializedResumeKeyRef = useRef<string>(
+    `${media.id}:${media.tmdbId || ''}:${seasonNumber || 1}:${episodeNumber || 1}:${startOver ? '1' : '0'}`
+  );
   const latestMediaRef = useRef<MediaItem>(media);
   latestMediaRef.current = media;
 
@@ -302,6 +306,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     [media, getWatchProgressForMedia]
   );
 
+  const computeResumeRef = useRef(computeResumeForEpisode);
+  computeResumeRef.current = computeResumeForEpisode;
+
   const [startAtSeconds, setStartAtSeconds] = useState<number>(() => {
     const initial = computeResumeForEpisode(seasonNumber || 1, episodeNumber || 1, startOver);
     initialSeekRef.current = initial;
@@ -318,16 +325,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  // Sync saved resume position only when opening a different title, episode, or startOver mode
+  // Compute initial startAtSeconds strictly ONCE per title/episode/startOver session
+  // so background progress saves never mutate activeStreamSource.url or reload a playing player
   useEffect(() => {
-    const resumeSec = computeResumeForEpisode(currentSeason, currentEpisode, startOver);
+    const sessionKey = `${media.id}:${media.tmdbId || ''}:${currentSeason}:${currentEpisode}:${startOver ? '1' : '0'}`;
+    if (initializedResumeKeyRef.current === sessionKey) {
+      return;
+    }
+    initializedResumeKeyRef.current = sessionKey;
+    hasMediaStartedRef.current = false;
+    const resumeSec = computeResumeRef.current(currentSeason, currentEpisode, startOver);
     initialSeekRef.current = resumeSec;
     setStartAtSeconds(resumeSec);
     lastSavedProgressSecRef.current = 0;
     resumeAppliedRef.current = false;
     embedLastPosRef.current = null;
     setResumedBannerSec(null);
-  }, [media.id, media.tmdbId, currentSeason, currentEpisode, startOver, computeResumeForEpisode]);
+  }, [media.id, media.tmdbId, currentSeason, currentEpisode, startOver]);
 
   useEffect(() => {
     if (!resumedBannerSec || resumedBannerSec <= 5) return;
@@ -463,6 +477,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const advanceAutoServer = useCallback(
     (failedId: AnyServerId) => {
+      if (hasMediaStartedRef.current) return;
       setFailedServers((prev) => (prev.includes(failedId) ? prev : [...prev, failedId]));
       if (serverSwitchMode !== 'auto') return;
 
@@ -470,6 +485,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         (srv, idx) => idx > queueIndex && srv !== failedId && !failedServers.includes(srv)
       );
       if (nextIdx >= 0) {
+        hasMediaStartedRef.current = false;
         setQueueIndex(nextIdx);
         setServerProbeStatus('switching');
         setIframeLoaded(false);
@@ -482,20 +498,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     [serverSwitchMode, serverQueue, queueIndex, failedServers]
   );
 
-  // Automatic failover ONLY in Auto mode if an embed genuinely fails to load before iframeLoaded
+  // Automatic failover ONLY in Auto mode before the embed has loaded or begun playback
   useEffect(() => {
     if (
       serverSwitchMode !== 'auto' ||
       isResolvingServer ||
       playerMode !== 'stream' ||
       iframeLoaded ||
+      hasMediaStartedRef.current ||
       serverProbeStatus === 'exhausted'
     ) {
       return;
     }
-    const stallMs = activeServer === 'vidlink' || activeServer === 'vidnest' ? 8500 : 6000;
+    const stallMs = activeServer === 'vidlink' || activeServer === 'vidnest' ? 9500 : 7500;
     const timeout = window.setTimeout(() => {
-      advanceAutoServer(activeServer);
+      if (!hasMediaStartedRef.current) {
+        advanceAutoServer(activeServer);
+      }
     }, stallMs);
 
     return () => window.clearTimeout(timeout);
@@ -730,6 +749,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
         if (matchedEntry?.progress?.duration && matchedEntry.progress.duration > 0) {
           const watched = matchedEntry.progress.watched || 0;
+          if (watched > 1) {
+            hasMediaStartedRef.current = true;
+            setIframeLoaded(true);
+            setIsPlaying(true);
+          }
           const dur = matchedEntry.progress.duration;
           const pct = Math.min(99, Math.max(1, Math.round((watched / dur) * 100)));
           const sNum = matchedEntry.last_season_watched
@@ -792,6 +816,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       }
 
       if (playerEvent === 'play') {
+        hasMediaStartedRef.current = true;
         setIsPlaying(true);
         setIframeLoaded(true);
       } else if (playerEvent === 'pause' || playerEvent === 'seeked') {
@@ -811,6 +836,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           });
         }
       } else if (playerEvent === 'timeupdate') {
+        if (curSec > 1) {
+          hasMediaStartedRef.current = true;
+        }
         setIsPlaying(true);
         setIframeLoaded(true);
         if (curSec > 5 && Math.abs(curSec - lastSavedProgressSecRef.current) >= 5) {
@@ -995,13 +1023,19 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     providerCfg.subLabel,
   ]);
 
+  const handleNativeSourceErrorRef = useRef(handleNativeSourceError);
+  handleNativeSourceErrorRef.current = handleNativeSourceError;
+
+  const isWaitingForOfflineBlob =
+    playerMode === 'offline' && Boolean(downloadedItem?.hasLocalBlob) && !offlinePlaybackUrl;
+
   // Native HTML5 / HLS video engine with smart ABR, codec preference, buffer stability & recovery
   useEffect(() => {
     if (playerMode !== 'native' && playerMode !== 'offline') return;
     const video = videoRef.current;
     if (!video) return;
 
-    if (playerMode === 'offline' && downloadedItem?.hasLocalBlob && !offlinePlaybackUrl) {
+    if (isWaitingForOfflineBlob) {
       setIsLoading(true);
       return;
     }
@@ -1157,7 +1191,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         }
 
         hls.destroy();
-        handleNativeSourceError();
+        handleNativeSourceErrorRef.current();
       });
 
       hlsRef.current = hls;
@@ -1180,7 +1214,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       video.removeAttribute('src');
       video.load();
     };
-  }, [playerMode, rawNativeSource, effectiveNativeSource, handleNativeSourceError, downloadedItem?.hasLocalBlob, offlinePlaybackUrl]);
+  }, [playerMode, rawNativeSource, effectiveNativeSource, isWaitingForOfflineBlob]);
 
   const applyInitialResumeSeek = useCallback((video: HTMLVideoElement | null) => {
     if (!video) return;
@@ -1223,6 +1257,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   };
 
   const handleSelectManualServer = (target: 'direct' | AnyServerId) => {
+    hasMediaStartedRef.current = false;
     setServerSwitchMode('manual');
     setServerProbeStatus('manual');
     setShowServerMenu(false);
@@ -1369,6 +1404,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               persistPlaybackProgress({ flush: false });
             }}
             onPlaying={() => {
+              hasMediaStartedRef.current = true;
               setIsLoading(false);
               setIsPlaying(true);
               setServerProbeStatus(serverSwitchMode === 'manual' ? 'manual' : 'found');
