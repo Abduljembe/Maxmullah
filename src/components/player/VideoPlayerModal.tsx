@@ -64,17 +64,40 @@ interface TrackOption {
   label: string;
 }
 
-const DEFAULT_FALLBACK_QUEUE: AnyServerId[] = [
+const DEFAULT_FALLBACK_QUEUE: AnyServerId[] = isNestedPreviewFrame()
+  ? [
+      'vidspark',
+      'vidnest',
+      'vidlink',
+      'vidsrc_su',
+      'vixsrc',
+      'vidsrc_sh',
+      'videasy',
+      'vidsrc_mov',
+      'vidsrc_win',
+      'vidsrc',
+    ]
+  : [
+      'vidspark',
+      'vidnest',
+      'vidlink',
+      'autoembed',
+      'vidsrc_su',
+      'vixsrc',
+      'vidsrc_sh',
+      'videasy',
+      'vidsrc_mov',
+      'vidsrc_win',
+      'vidsrc',
+    ];
+const SANDBOX_SAFE_SERVERS = new Set<AnyServerId>([
   'vidspark',
-  'vidsrc_sh',
-  'vidlink',
   'vidnest',
-  'vidsrc_su',
   'videasy',
   'vidsrc_mov',
   'vidsrc_win',
   'vidsrc',
-];
+]);
 const DEPRECATED_QUEUE_SERVERS = new Set<AnyServerId>([
   'vidfast',
   'superembed',
@@ -391,7 +414,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               availableServers: DEFAULT_FALLBACK_QUEUE,
               primeSrcHosts: [],
             }),
-          2400
+          8000
         )
       ),
     ]);
@@ -1474,6 +1497,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               data-mullahmax-player="true"
               src={activeStreamSource.url}
               title={media.title}
+              sandbox={
+                SANDBOX_SAFE_SERVERS.has(activeServer)
+                  ? 'allow-scripts allow-same-origin allow-forms allow-presentation'
+                  : undefined
+              }
               onLoad={(e) => {
                 injectAdShieldIntoIframe(e.currentTarget);
                 setIframeLoaded(true);

@@ -198,8 +198,8 @@ export function isAdFreeServer(serverId: AnyServerId): boolean {
 
 export function getNextFastestServer(currentServer: AnyServerId): AnyServerId {
   const order: AnyServerId[] = isNestedPreviewFrame()
-    ? ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vixsrc', 'vidsrc']
-    : ['vidspark', 'vidsrc_sh', 'autoembed', 'vidlink', 'vidsrc_wtf', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vixsrc', 'vidsrc'];
+    ? ['vidspark', 'vidnest', 'vidlink', 'vidsrc_su', 'vixsrc', 'vidsrc_sh', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vidsrc']
+    : ['vidspark', 'vidnest', 'vidlink', 'autoembed', 'vidsrc_su', 'vixsrc', 'vidsrc_wtf', 'vidsrc_sh', 'videasy', 'vidsrc_mov', 'vidsrc_win', 'vidsrc'];
   const idx = order.indexOf(currentServer);
   if (idx === -1 || idx === order.length - 1) {
     return order[0];
@@ -276,7 +276,7 @@ export interface VidLinkMediaDataEvent {
   data: Record<string, VidLinkMediaProgressEntry> | VidLinkMediaProgressEntry;
 }
 
-const STORAGE_KEY_PROVIDER = 'mullahmax_video_provider_cfg_v13';
+const STORAGE_KEY_PROVIDER = 'mullahmax_video_provider_cfg_v14';
 const STORAGE_KEY_RESUME_PREFIX = 'mullahmax_resume_sec_';
 export const STORAGE_KEY_VIDLINK_PROGRESS = 'vidLinkProgress';
 
@@ -854,7 +854,7 @@ export function generateStreamSource(
     };
   }
 
-  // 10. VidSrc.win (Shielded multi-server portal)
+  // 10. VidSrc.win (React Router SPA: use raw URL + iframe sandbox instead of embed-shield so /watch/{id} routes work)
   if (server === 'vidsrc_win') {
     const rawWinUrl =
       media.type === 'series'
@@ -862,7 +862,7 @@ export function generateStreamSource(
         : `https://vidsrc.win/watch/${targetId}`;
     return {
       type: 'iframe',
-      url: useShieldProxy ? wrapWithEmbedShieldProxy(rawWinUrl) : rawWinUrl,
+      url: rawWinUrl,
       providerName: 'VidSrc.win',
       serverId: 'vidsrc_win',
       targetId,
@@ -1213,7 +1213,7 @@ export async function fetchLiveServerSources(
       videasyAvailable: true,
       vixsrcAvailable: false,
       recommendedServer: 'vidspark',
-      availableServers: ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
+      availableServers: ['vidspark', 'vidnest', 'vidlink', 'vidsrc_su', 'vixsrc', 'vidsrc_sh', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
       primeSrcHosts: [],
     };
   })();

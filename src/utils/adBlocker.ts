@@ -13,7 +13,7 @@ declare global {
 }
 
 export const AD_NETWORK_PATTERN =
-  /popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|adserver/i;
+  /popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|adserver|alchemmauls|czernik|reliedhounder|crowdsynonym|dieiecj|euoffrs|al5sm|reavery|createlouisville|tagivi|aqle3/i;
 
 let isShieldInstalled = false;
 const prewarmedOrigins = new Set<string>();
@@ -41,7 +41,7 @@ export function getInFrameAntiRedirectScript(): string {
   return `(function(){
     if(window.__MULLAHMAX_FRAME_SHIELD__)return;
     window.__MULLAHMAX_FRAME_SHIELD__=true;
-    var AD_RE=/popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|adserver/i;
+    var AD_RE=/popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|adserver|alchemmauls|czernik|reliedhounder|crowdsynonym|dieiecj|euoffrs|al5sm|reavery|createlouisville|tagivi|aqle3/i;
     try{Object.defineProperty(window,'open',{configurable:false,writable:false,value:function(){return null;}});}catch(e){window.open=function(){return null;};}
     try{
       var origAClick=HTMLAnchorElement.prototype.click;

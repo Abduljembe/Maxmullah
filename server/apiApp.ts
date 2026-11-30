@@ -918,7 +918,7 @@ async function resolveDirectMediaSource(
   return null;
 }
 
-const STREAM_ENVELOPE_BASE = 'https://new.vidnest.fun';
+const STREAM_ENVELOPE_BASE = 'https://promox.vidnest.fun';
 const STREAM_ENVELOPE_REFERER = 'https://vidnest.fun/';
 const STREAM_ENVELOPE_KEY = 'K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2';
 const ONEHD_WORKER_BASE = 'https://vidrift-cf.money-2.workers.dev';
@@ -1126,7 +1126,7 @@ async function resolvePublicDirectStream(
     ? resolveVidSparkDirectStream(type, vidsparkIdSlug, season, episode)
     : Promise.resolve(null);
 
-  if (tmdbId <= 0 || Date.now() < publicDirectCooldownUntil) {
+  if (tmdbId <= 0) {
     const vidsparkOnly = await vidsparkPromise;
     return vidsparkOnly ? { primary: vidsparkOnly.resolution, fallbacks: [] } : null;
   }
@@ -1170,7 +1170,7 @@ async function resolvePublicDirectStream(
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(2200),
+        signal: AbortSignal.timeout(7500),
       });
       if (!apiRes.ok) return null;
       const rawJson = await apiRes.json().catch(() => null);
@@ -1245,7 +1245,7 @@ async function resolvePublicDirectStream(
           Referer: validRef ? validRef.toString() : STREAM_ENVELOPE_REFERER,
           Origin: validRef ? validRef.origin : 'https://vidnest.fun',
         },
-        signal: AbortSignal.timeout(2200),
+        signal: AbortSignal.timeout(2800),
       });
       if (!verifyRes.ok && verifyRes.status !== 206) return null;
       const ct = (verifyRes.headers.get('content-type') || '').toLowerCase();
@@ -1332,22 +1332,40 @@ async function resolvePublicDirectStream(
     }
   };
 
-  const [settled, vidsparkResult] = await Promise.all([
-    Promise.allSettled(candidates.map((c) => probeSource(c))),
+  type ProbeHit = { rank: number; resolution: DirectMediaResolution };
+  const validResults: ProbeHit[] = [];
+  const allPromises: Array<Promise<ProbeHit | null>> = [
     vidsparkPromise,
-  ]);
-  const validResults = settled
-    .map((r) => (r.status === 'fulfilled' ? r.value : null))
-    .filter((v): v is { rank: number; resolution: DirectMediaResolution } => v !== null);
+    ...candidates.map((c) => probeSource(c)),
+  ];
 
-  if (vidsparkResult) {
-    validResults.push(vidsparkResult);
-  }
+  await new Promise<void>((resolve) => {
+    let remaining = allPromises.length;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve();
+    };
+    for (const p of allPromises) {
+      p.then((hit) => {
+        if (hit) {
+          validResults.push(hit);
+          if (!graceTimer && remaining > 1) {
+            graceTimer = setTimeout(finish, 900);
+          }
+        }
+      })
+        .catch(() => {})
+        .finally(() => {
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        });
+    }
+  });
 
   validResults.sort((a, b) => a.rank - b.rank);
 
   if (validResults.length === 0) {
-    publicDirectCooldownUntil = Date.now() + PUBLIC_DIRECT_COOLDOWN_MS;
     return null;
   }
 
@@ -1394,7 +1412,7 @@ function isAllowedEmbedShieldUrl(rawUrl: string): URL | null {
 const INFRAME_SHIELD_SCRIPT = `<script id="mullahmax-frame-js-shield">(function(){
   if(window.__MULLAHMAX_FRAME_SHIELD__)return;
   window.__MULLAHMAX_FRAME_SHIELD__=true;
-  var AD_RE=/popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|createlouisville|tagivi|adserver/i;
+  var AD_RE=/popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|createlouisville|tagivi|alchemmauls|czernik|reliedhounder|crowdsynonym|dieiecj|euoffrs|al5sm|aqle3|adserver/i;
   try{Object.defineProperty(window,'open',{configurable:false,writable:false,value:function(){return null;}});}catch(e){window.open=function(){return null;};}
   try{
     var origAClick=HTMLAnchorElement.prototype.click;
@@ -1907,11 +1925,12 @@ export function createApiApp(existingApp?: express.Express): express.Express {
       const vixsrcAvailable = inVixCatalog && vixEmbedOk;
 
       const availableServers: Array<
-        'vidspark' | 'vidsrc_sh' | 'vidlink' | 'vidnest' | 'vidsrc_su' | 'videasy' | 'vidsrc_mov' | 'vidsrc_win' | 'vixsrc'
-      > = ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'];
+        'vidspark' | 'vidnest' | 'vidlink' | 'vidsrc_su' | 'vixsrc' | 'vidsrc_sh' | 'videasy' | 'vidsrc_mov' | 'vidsrc_win'
+      > = ['vidspark', 'vidnest', 'vidlink', 'vidsrc_su'];
       if (vixsrcAvailable) availableServers.push('vixsrc');
+      availableServers.push('vidsrc_sh', 'videasy', 'vidsrc_mov', 'vidsrc_win');
 
-      const recommendedServer: 'vidspark' | 'vidsrc_sh' | 'vixsrc' | 'vidlink' = 'vidspark';
+      const recommendedServer: 'vidspark' | 'vidnest' | 'vidsrc_sh' | 'vixsrc' | 'vidlink' = 'vidspark';
 
       const payload = {
         directStreamUrl: directResolution?.primary.url,
@@ -1951,7 +1970,7 @@ export function createApiApp(existingApp?: express.Express): express.Express {
         videasyAvailable: true,
         vixsrcAvailable: false,
         recommendedServer: 'vidspark',
-        availableServers: ['vidspark', 'vidsrc_sh', 'vidlink', 'vidnest', 'vidsrc_su', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
+        availableServers: ['vidspark', 'vidnest', 'vidlink', 'vidsrc_su', 'vidsrc_sh', 'videasy', 'vidsrc_mov', 'vidsrc_win'],
         primeSrcHosts: [],
       });
     }
@@ -2436,11 +2455,11 @@ export function createApiApp(existingApp?: express.Express): express.Express {
       let html = await upstream.text();
 
       html = html.replace(
-        /<script\b[^>]*\bsrc\s*=\s*["'][^"']*(?:popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|createlouisville|tagivi|disable-devtool|adserver)[^"']*["'][^>]*>[\s\S]*?<\/script>/gi,
+        /<script\b[^>]*\bsrc\s*=\s*["'][^"']*(?:popads|popcash|propeller|adsterra|monetag|exoclick|juicyads|hilltopads|acscdn|onmarshtomorrow|onclickalgo|onclkds|doubleclick|googlesyndication|histats|ad-maven|bidvertiser|trafficjunky|clksite|clickadu|realsrv|trackwill|tsyndicate|createlouisville|tagivi|alchemmauls|czernik|reliedhounder|crowdsynonym|dieiecj|euoffrs|al5sm|aqle3|disable-devtool|adserver)[^"']*["'][^>]*>[\s\S]*?<\/script>/gi,
         ''
       );
       html = html.replace(
-        /<script\b[^>]*>[\s\S]*?(?:Histats|popunder|onclickalgo|onmarshtomorrow|disable-devtool)[\s\S]*?<\/script>/gi,
+        /<script\b[^>]*>[\s\S]*?(?:Histats|popunder|onclickalgo|onmarshtomorrow|disable-devtool|tjPopLoaded|affiliateUrl|al5sm|alchemmauls)[\s\S]*?<\/script>/gi,
         ''
       );
       html = html.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '');
